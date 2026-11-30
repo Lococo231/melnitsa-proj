@@ -22,20 +22,12 @@ from PySide6.QtWidgets import (
     QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 
-import workflow_ui
 import workspace_ui
 import timeline_ui
 from operator_export import save_selected_export
 from spatial_model import FORMULAS
 
-SIM_KEYS = {
-    'sim0': ('r008', 'R0,08', '%'),
-    'sim1': ('r0045', 'R0,045', '%'),
-    'sim2': ('blaine_proxy', 'Блейн (прокси)', 'см²/г'),
-    'sim3': ('media_mass_t', 'Масса мелющих тел', 'т'),
-    'sim4': ('wear_cumulative_t', 'Накопленный износ мелющих тел', 'т'),
-    'sim5': ('chamber_diameters_mm', 'Средний диаметр по камерам', 'мм'),
-}
+
 
 HTML_HELP = """
 <h2>Как работает программа</h2>
@@ -616,9 +608,6 @@ def install(MillWindow):
                 table.setItem(r, c, QTableWidgetItem(str(val)))
         table.resizeColumnsToContents()
 
-    def _current_result_for_sim(window):
-        return getattr(window,'_session_history_result',None) or getattr(window, '_timeline_outcome', None)
-
     def _open_current_segment(window):
         table = getattr(window, '_segment_table', None)
         if table is None or table.currentRow() < 0:
@@ -627,53 +616,6 @@ def install(MillWindow):
         segment = window._sim_segments[idx]
         SimulationDetailDialog(segment, window).exec()
 
-    def _plot_simulation(window, result):
-        # Use the combined sequential simulations instead of one isolated run.
-        combined = _current_result_for_sim(window)
-        if not combined or not combined.get('baseline'):
-            return
-        panel = window.sim_plot
-        if not panel.isVisible():return
-        key = getattr(window, '_workspace_chart_picker', None)
-        chart_key = key.currentData() if key is not None else 'sim0'
-        if chart_key not in SIM_KEYS:
-            chart_key = 'sim0'
-        value_key, title, unit = SIM_KEYS[chart_key]
-        baseline = combined['baseline']
-        x = [float(row.get('hour', 0.0)) for row in baseline]
-        panel.figure.clear()
-        ax = panel.figure.subplots(1, 1)
-        panel.axis(ax, title, ylabel=unit)
-        # boundaries between simulation segments
-        for seg in getattr(window, '_sim_segments', [])[:-1]:
-            boundary = seg.get('_offset_end', 0.0)
-            ax.axvline(boundary, color='#dbe6ef', ls='--', lw=1.0, alpha=0.8)
-        if value_key == 'chamber_diameters_mm':
-            chamber_names = sorted({k for row in baseline for k in row.get('chamber_diameters_mm', {})})
-            colors = ('#66cbe1', '#e9ad73', '#95d6ad', '#d4a4ef')
-            for i, name in enumerate(chamber_names):
-                y = [row.get('chamber_diameters_mm', {}).get(name) for row in baseline]
-                ax.plot(x, y, lw=1.7, label=name, color=colors[i % len(colors)])
-            ax.legend(loc='upper right', fontsize=8)
-        else:
-            y = [row.get(value_key) for row in baseline]
-            ax.plot(x, y, lw=1.9, color='#e9ad73', label='Суммарная симуляция')
-            if chart_key in ('sim0', 'sim1', 'sim2'):
-                ymin = [row.get(value_key + '_minimum') for row in baseline]
-                ymax = [row.get(value_key + '_maximum') for row in baseline]
-                if any(v is not None for v in ymin):
-                    ax.plot(x, ymin, lw=1.2, ls='--', color='#ff6b80', label='Мин.')
-                if any(v is not None for v in ymax):
-                    ax.plot(x, ymax, lw=1.2, ls='--', color='#ff6b80', label='Макс.')
-            ax.legend(loc='upper right', fontsize=8)
-        ax.set_xlim(0, max(0.01, combined['hours']))
-        panel.figure.subplots_adjust(left=.085, right=.97, top=.90, bottom=.18)
-        panel.set_time_range(combined['hours'])
-        panel._plot_layers.setCurrentWidget(panel.canvas)
-        panel.canvas.show()
-        panel.canvas.draw_idle()
-        if hasattr(window, '_workspace_chart_hint'):
-            window._workspace_chart_hint.hide()
 
     def build(self):
         old_build(self)
@@ -697,10 +639,6 @@ def install(MillWindow):
         # stop using auto text that suggests editable planning.
         if hasattr(self, 'sim_apply'):
             self.sim_apply.setText('Внести план')
-        # drive the simulation view from combined segments.
-        self._workspace_change_chart = lambda: _plot_simulation(self, _current_result_for_sim(self))
-        workspace_ui._one_sim_chart = lambda window, result: _plot_simulation(window, result)
-        workflow_ui._sim_plot = lambda window, result: _plot_simulation(window, result)
         _refresh_segment_log(self)
 
     def sim_done(self, n, result):
@@ -735,8 +673,6 @@ def install(MillWindow):
             controller=getattr(self,'_live_controller',None)
             if controller is not None:controller.mark()
         old_done(self, n, result)
-        if self.right.tabs.currentIndex() == self.sim_tab_index:
-            _plot_simulation(self, _current_result_for_sim(self))
 
     def sim_fail(self, n, error):
         old_fail(self, n, error)
