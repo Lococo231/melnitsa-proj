@@ -199,7 +199,7 @@ def _status(window,result):
           f"процессов отрисовки: {result.get('plot_workers',1)}.")
     if result.get('parallel_warning') or result.get('plot_warning'):
         msg+='\nПредупреждение ускорения: '+str(result.get('parallel_warning') or result.get('plot_warning'))
-    msg+='\nБлейн расчётный; Q при изменении шаров не моделируется физически. Проверить решение с технологом.'
+    msg+='\nБлейн и выпуск расчётные; параметры транспорта и засорения требуют заводской калибровки. Проверить решение с технологом.'
     window.sim_status.setText(msg)
     window.sim_status.setStyleSheet('color:#ff8585' if bad and not actions else 'color:#8ddfc5')
     window.sim_apply.setText('Перенести предложенные операции в журнал')

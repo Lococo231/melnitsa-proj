@@ -468,7 +468,13 @@ def install(MillWindow):
         self._sim_timer.stop()
         try:
             cfg=self.collect_config()
-            # Базовая валидация уже выполняется collect_config.
+            snapshot=deepcopy(cfg)
+            segments=getattr(self,'_sim_segments',[])
+            continuing=bool(segments and self._segment_continue.isChecked())
+            if continuing:
+                from operation_timeline import continuation_config
+                last=segments[-1]
+                cfg=continuation_config(cfg,last['result'],last['snapshot'])
         except Exception as exc:
             self.sim_status.setStyleSheet('color:#ff8585')
             self.sim_status.setText('Исправьте ввод: '+str(exc))
@@ -481,7 +487,14 @@ def install(MillWindow):
         self._sim_pool.clear()  # сброс устаревших задач в очереди, текущую не прерываем
         self.sim_status.setStyleSheet('color:#aec0ce')
         self.sim_status.setText(f'Симуляция {cfg["simulation_days"]} дней по {cfg["simulation_hours_per_day"]:g} ч: анализ выхода из диапазонов и поиск коррекции…')
-        self._sim_pool.start(SimJob(n,deepcopy(cfg),self._sim_signals))
+        if hasattr(self,'_sim_segments'):
+            from datetime import datetime
+            self._segment_capture_requested=True
+            self._segment_pending_snapshot=snapshot
+            self._segment_pending_timestamp=datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            self._segment_pending_generation=n
+            self._segment_pending_new_series=bool(segments and not continuing)
+        self._sim_pool.start(SimJob(n,cfg,self._sim_signals))
 
     def sim_done(self,n,result):
         if n != self._sim_generation:

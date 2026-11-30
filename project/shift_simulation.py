@@ -78,8 +78,9 @@ def _install_manual(cfg: dict, cohorts: list[dict], when: float) -> None:
         if not pieces:
             continue
         actual_t = mass_for_count_t(item, pieces)
-        cohorts.append({**item, 'initial_t': actual_t, 'id': 100000+idx,
-                        'batch': 100000+idx,
+        identifier=max((c.get('id',0) for c in cohorts),default=-1)+1
+        cohorts.append({**item, 'initial_t': actual_t, 'id': identifier,
+                        'batch': 100000+identifier,
                         'd0': item['diameter_mm'], 'd': item['diameter_mm'],
                         'n': pieces, 'initial_kg': actual_t*1000,
                         'cumulative_loss_kg': 0.})

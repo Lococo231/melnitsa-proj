@@ -215,7 +215,8 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
              capture_states: bool = False,
              runtime_states: dict | None = None,
              resume: tuple[dict, list[dict], float] | None = None,
-             stop_at_first_failure: bool = False) -> tuple[list[dict], dict, dict]:
+             stop_at_first_failure: bool = False,
+             initial_state: dict | None = None) -> tuple[list[dict], dict, dict]:
     # Вторая траектория начинается непосредственно в точке коррекции.
     # Ранее выполненные события и износ уже содержатся в снапшоте.
     operating = deepcopy(cfg if resume is None else resume[0])
@@ -225,6 +226,15 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
     logs = {'cement_changes': [], 'media_changes': [], 'parameter_changes': []}
     wear_cumulative_t = 0. if resume is None else float(resume[2])
     produced_t=float(operating.get('_production_t',0.))
+    # События нового отрезка на нулевом часу выполняются, в отличие от resume поиска.
+    if initial_state is not None:
+        if resume is not None:
+            raise ValueError('Нельзя одновременно продолжить отрезок и сценарий')
+        cohorts=deepcopy(initial_state['cohorts'])
+        operating['_material_state']=deepcopy(initial_state['material_state'])
+        wear_cumulative_t=float(initial_state['wear_cumulative_t'])
+        produced_t=float(initial_state['production_t'])
+        operating['_production_t']=produced_t
     recovery_until=times[0]+float(operating.get('reload_recovery_h',4.)) if times else 0.
     recovered=False
     days_hours = float(operating.get('simulation_hours_per_day', 8))
@@ -523,6 +533,40 @@ def _emit(callback, stage, payload):
         callback(stage, payload)
 
 
+PLAN_KEYS = ('manual_reloads','media_events','parameter_events','cement_events','throughput_schedule')
+
+
+def continuation_config(cfg: dict, previous: dict, previous_input: dict) -> dict:
+    """Продолжить базовую траекторию с новыми уставками, не повторяя старые строки."""
+    current=deepcopy(cfg)
+    state=deepcopy(previous['final_state'])
+    old_mill=previous_input['mills'][0]
+    new_mill=current['mills'][0]
+    geometry=lambda m:(m.get('name'),m['diaphragm_m'],
+                       tuple(ch['length_m'] for ch in m['chambers']))
+    if geometry(old_mill)!=geometry(new_mill):
+        raise ValueError('Изменена мельница или осевая геометрия. Начните новую серию.')
+    if current['media']!=previous_input['media']:
+        raise ValueError('Начальная загрузка изменена. Для продолжения задайте догрузку/выгрузку в журнале или начните новую серию.')
+    # Учитываем кратность одинаковых строк и сохраняем только всё ещё видимые старые строки.
+    old_plans=state.get('consumed_plans',{})
+    retained={}
+    for key in PLAN_KEYS:
+        old=deepcopy(old_plans.get(key,[]))
+        pending=[]
+        retained[key]=[]
+        for row in current.get(key,[]):
+            if row in old:
+                old.remove(row)
+                retained[key].append(row)
+            else:
+                pending.append(row)
+        current[key]=pending
+    state['consumed_plans']=retained
+    current['_continuation']=state
+    return current
+
+
 def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
                                 observations: int = 100, candidate_limit: int = 84,
                                 parallel: bool = True, max_workers: int | None = None,
@@ -539,6 +583,7 @@ def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
     if not 1 <= max_actions <= 3:
         raise ValueError('max_actions должен быть от 1 до 3')
     cfg = deepcopy(cfg)
+    initial_state=cfg.pop('_continuation',None)
     total = hours_of_operation(cfg)
     cfg['horizon_h'] = total
     _validate_events(cfg, total)
@@ -549,17 +594,24 @@ def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
             ticks.append(t)
             observed.add(t)
     ticks = sorted(set(ticks))
-    reference = _reference_weight(cfg)
+    reference = float(initial_state['reference_weight']) if initial_state is not None else _reference_weight(cfg)
     runtime_states = {}
     baseline, states, logs = _perform(cfg, ticks, observed, reference,
-                                     capture_states=True, runtime_states=runtime_states)
+                                     capture_states=True, runtime_states=runtime_states, initial_state=initial_state)
+    final_operating=runtime_states[baseline[-1]['hour']]
+    old_plans=initial_state.get('consumed_plans',{}) if initial_state is not None else {}
+    consumed={key:old_plans.get(key,[])+[r for r in cfg.get(key,[]) if 0<=float(r['hour'])<=total]
+              for key in PLAN_KEYS}
+    final_state=dict(cohorts=states[baseline[-1]['hour']], material_state=final_operating['_material_state'],
+                     wear_cumulative_t=baseline[-1]['wear_cumulative_t'],production_t=baseline[-1]['production_t'],
+                     reference_weight=reference,consumed_plans=consumed)
     bad = next((item for item in baseline if not item['ok']), None)
     result = {'hours': total, 'days': int(cfg.get('simulation_days', 5)),
               'hours_per_day': float(cfg.get('simulation_hours_per_day', 8.)),
               'profile': profile_name(cfg), 'baseline': baseline,
               'optimized': None, 'action': None, 'actions': [],
               'first_bad': bad, 'evaluated': 0, 'parallel_workers': 1,
-              'search_levels': {}, **logs}
+              'search_levels': {}, 'final_state':final_state, **logs}
     _emit(progress_callback, 'baseline', {'points':len(baseline),
           'first_bad_hour':bad['hour'] if bad else None})
     if bad is None:

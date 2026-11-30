@@ -177,7 +177,7 @@ def _combine_segments(segments: list[dict]) -> dict | None:
     offset = 0.0
     days = 0.0
     for index, segment in enumerate(segments, 1):
-        result = deepcopy(segment['result'])
+        result = segment['result']
         baseline = result.get('baseline') or []
         for row in baseline:
             nr = deepcopy(row)
@@ -203,7 +203,7 @@ def _combine_segments(segments: list[dict]) -> dict | None:
         hours = float(result.get('hours', 0.0) or 0.0)
         offset += hours
         days += float(result.get('days', 0.0) or 0.0)
-    last = deepcopy(segments[-1]['result'])
+    last = segments[-1]['result']
     for key in ('samples', 'sample_rows', 'summary', 'recommendation', 'action', 'warnings'):
         if key in last:
             total[key] = deepcopy(last[key])
@@ -572,10 +572,16 @@ def install(MillWindow):
         hdr.setStyleSheet('background:#2a4a61; color:#eef4f8; padding:7px 10px; '
                           'border-top-left-radius:5px; border-top-right-radius:5px;')
         bl.addWidget(hdr)
-        note = QLabel('Каждый запуск «Пуск» сохраняет номер симуляции, вид цемента, длительность и снимок входных данных.')
+        note = QLabel('Продолжение переносит изношенные шары, запас материала и засорение. '
+                      'Уставки берутся из текущих полей; новые строки журнала выполняются относительно начала отрезка, '
+                      'прежние строки не повторяются. Предложения оптимизатора не применяются автоматически. '
+                      'Снимите флажок для новой серии (журнал заменяется после успешного расчёта).')
         note.setWordWrap(True)
         note.setStyleSheet('padding:0 10px; color:#bcd2de;')
         bl.addWidget(note)
+        window._segment_continue=QCheckBox('Продолжать с конечного состояния предыдущего отрезка')
+        window._segment_continue.setChecked(True)
+        bl.addWidget(window._segment_continue)
         table = QTableWidget()
         table.setColumnCount(4)
         table.setHorizontalHeaderLabels(['№', 'Вид цемента', 'Длительность', 'Время запуска'])
@@ -593,19 +599,6 @@ def install(MillWindow):
         window._sim_segments = []
         window._session_history_result = None
         window._segment_capture_requested = False
-        # run button hooks
-        run_btn = _find_run_button(window)
-        if run_btn is not None:
-            def mark_capture():
-                window._segment_capture_requested = True
-                try:
-                    window._segment_pending_snapshot = deepcopy(window.collect_config())
-                except Exception:
-                    window._segment_pending_snapshot = {}
-                window._segment_pending_timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                window._segment_pending_generation = window._sim_generation
-            run_btn.clicked.connect(mark_capture)
-            window._segment_run_button = run_btn
 
     def _refresh_segment_log(window):
         table = getattr(window, '_segment_table', None)
@@ -620,8 +613,7 @@ def install(MillWindow):
         table.resizeColumnsToContents()
 
     def _current_result_for_sim(window):
-        combined = _combine_segments(getattr(window, '_sim_segments', []))
-        return combined or getattr(window, '_timeline_outcome', None)
+        return getattr(window,'_session_history_result',None) or getattr(window, '_timeline_outcome', None)
 
     def _open_current_segment(window):
         table = getattr(window, '_segment_table', None)
@@ -711,6 +703,9 @@ def install(MillWindow):
             return
         if (getattr(self, '_segment_capture_requested', False)
                 and n == getattr(self, '_segment_pending_generation', None)):
+            if getattr(self,'_segment_pending_new_series',False):
+                self._sim_segments.clear()
+            self._segment_continue.setChecked(True)
             snapshot = deepcopy(getattr(self, '_segment_pending_snapshot', {}) or {})
             cement = _infer_cement_name(self, snapshot)
             duration = _infer_duration_text(result)
