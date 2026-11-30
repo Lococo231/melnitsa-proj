@@ -50,7 +50,7 @@ def _execute(part, cfg, run=None):
     if part=='input_quality':
         return quality_at(cfg,initial_cohorts(cfg),samples=14)
     if part=='final_quality':
-        return quality_at(config_at_time(cfg,cfg['horizon_h']),run['cohorts'],samples=14)
+        return quality_at(config_at_time(cfg,cfg['horizon_h']),run['cohorts'],samples=14,state=run.get('material_state'))
     if part=='recommendations':
         return recommends(cfg,run)
     raise ValueError(part)

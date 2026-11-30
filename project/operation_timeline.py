@@ -174,7 +174,10 @@ def _config_row(cfg: dict, cohorts: list[dict], hour: float, reference: float,
            'diameter_m': float(cfg['mills'][0]['diameter_m']),
            'power_kw': float(cfg['mills'][0]['power_kw']),
            'fresh_feed_tph': throughput_at(cfg,hour),
-           'clog_fraction': q['clog_fraction'], 'quality_available': q['quality_available']}
+           'clog_fraction': q['clog_fraction'], 'quality_available': q['quality_available'],
+           'material_hold_t':q['material_hold_t'],'retained_t':q['retained_t'],
+           'actual_feed_tph':q['mill_feed_tph'],'screen_flow_tph':q['screen_flow_tph'],
+           'screen_capacity_tph':q['screen_capacity_tph'],'chamber_hold_t':q['chamber_hold_t']}
     for key, _ in METRICS:
         bounds = PROFILES[profile].get(key, {})
         row[key + '_minimum'] = bounds.get('min')
@@ -313,13 +316,8 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
             if stop_at_first_failure and not entry['ok']:
                 return records, states, logs
         if idx < len(times)-1:
-            mass_before = sum(cohort_mass(c) for c in cohorts)
-            removed_before = sum(c.get('removed_kg', 0.) for c in cohorts)
-            _wear_step(operating, cohorts, reference, now, times[idx+1])
-            mass_after = sum(cohort_mass(c) for c in cohorts)
-            removed_after = sum(c.get('removed_kg', 0.) for c in cohorts)
-            wear_cumulative_t += max(0.,
-                mass_before-mass_after-(removed_after-removed_before))/1000.0
+            worn,_ = _wear_step(operating, cohorts, reference, now, times[idx+1])
+            wear_cumulative_t += worn/1000.
     return records, states, logs
 
 
@@ -559,17 +557,7 @@ def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
     if not optimize:
         result['status'] = 'Обнаружено отклонение от действующих на тот час технологических целей.'
         return result
-    # Q(t) в данном ядре задано извне и не зависит от состава шаров.
-    # Нет смысла нагружать все ядра поиском при нарушенной уставке Q.
-    if any('Производительность' in str(v) for row in baseline
-           for v in row.get('violations', [])):
-        result['status'] = ('В прогнозе нарушен минимум производительности Q. '
-                            'Загрузкой мелющих тел его исправить нельзя: Q(t) '
-                            'задаётся оператором независимо от состава загрузки. '
-                            'Измените режим/подачу или минимальную уставку Q.')
-        result['blocked_by_throughput'] = True
-        return result
-
+    # Производительность зависит от проходимости и загрузки: не исключаем такие сценарии из поиска.
     ix = baseline.index(bad)
     when = baseline[max(0, ix-1)]['hour']
     snap = (runtime_states[when], states[when],

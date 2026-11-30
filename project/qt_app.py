@@ -882,7 +882,7 @@ class MillWindow(QMainWindow):
         try:
             cfg = self.collect_config()
             run = simulate_wear(cfg)
-            quality = quality_at(config_at_time(cfg, cfg['horizon_h']), run['cohorts'])
+            quality = quality_at(config_at_time(cfg, cfg['horizon_h']), run['cohorts'], state=run.get('material_state'))
             reco = recommends(cfg, run)
             self.config_data = deepcopy(cfg)
             self.run_data = run

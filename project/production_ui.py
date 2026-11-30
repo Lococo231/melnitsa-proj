@@ -430,7 +430,7 @@ def install(MillWindow):
                                    else '✕ Выход за заданные технологические цели')
                                    + '\n' + ' · '.join(f"{r['label']}: {_fmt(r['value'],2)} "
                                             + ('✓' if r['ok'] else '✕') for r in checks))
-        self.quality_status.setText(self.quality_status.text()+f"\nЗаданная подача: {quality['requested_product_tph']:.2f} т/ч; расчётный выпуск: {quality['product_tph']:.2f} т/ч; засорение: {100*quality['clog_fraction']:.1f}% (равновесная оценка)."+('' if quality['quality_available'] else '\nНет выпуска: показатели качества не определены.'))
+        self.quality_status.setText(self.quality_status.text()+f"\nЗаданная подача: {quality['requested_product_tph']:.2f} т/ч; расчётный выпуск: {quality['product_tph']:.2f} т/ч; засорение: {100*quality['clog_fraction']:.1f}%; запас материала: {quality['material_hold_t']:.2f} т."+('' if quality['quality_available'] else '\nНет выпуска: показатели качества не определены.'))
         self.quality_status.setStyleSheet('color:#88e4c7' if passed else 'color:#ff7878')
         op_wi = quality.get('operating_wi_kwh_t')
         self.derived_label.setText(
@@ -463,7 +463,7 @@ def install(MillWindow):
             plan = self._get_plan()
             self.optimization_note.setText(plan['status'] +
                 f". Всего: {plan['total_t']:.3f} т; профиль: {profile_name(cfg)}. "
-                'Производительность Q зафиксирована исходными измерениями, а не оптимизируется моделью.')
+                'Выпуск ограничивается перегородкой и запасом материала. Оценка плана — после установления режима.')
             from model import piece_count
             rows = []
             for r in plan['rows']:

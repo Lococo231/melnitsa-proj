@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import spatial_model as spatial
+import transient_material as transient
 
 MATERIALS = {
     "Сталь": {"rho": 7850.0, "k": 1.00, "grind": 1.00},
@@ -319,17 +320,21 @@ def snapshot(cohorts:list[dict], cfg:dict, t:float, cumulative_prod:float, cumul
     return d
 
 
-def advance_wear(cfg, cohorts, ref_w, start, end, q=None):
-    """Общий закон износа для всех симуляций; возвращает истёртую массу, кг."""
+def advance_wear(cfg, cohorts, ref_w, start, end):
+    """Продвинуть запас материала, сито и износ. Возвращает (износ, кг; выпуск, т)."""
     dt=end-start
-    if dt<=0 or not cohorts or cfg['mills'][0]['rpm']<=0:
-        return 0.
-    if q is None:
-        q=quality_at(config_at_time(cfg,start),cohorts,samples=1)['product_tph']
+    if dt<=0 or cfg['mills'][0]['rpm']<=0:
+        return 0.,0.
+    operating={**cfg,'throughput_mode':'Измеренная подача, т/ч','fresh_feed_tph':throughput_at(cfg,start)}
+    infos=chamber_info(cfg,cohorts)
+    state,gross_produced=transient.advance(operating,infos,throughput(operating)['mill_feed_tph'],mass_kg,MATERIALS,cfg.get('_material_state'),dt)
+    cfg['_material_state']=state
+    produced=gross_produced/(1+cfg['recycle_ratio'])
+    q=produced/dt
     contact=spatial.parameter(cfg,'wear_contact_fraction',.1,0,1)
     reference_q=spatial.parameter(cfg,'wear_contact_reference_tph',72.,0,20000)
     tau=spatial.parameter(cfg,'segregation_tau_h',12.,.01,10000)
-    weights=make_weights(cfg,cohorts,chamber_info(cfg,cohorts))
+    weights=make_weights(cfg,cohorts,infos)
     wear=0.
     for c,w in zip(cohorts,weights):
         if w<=0 or c['n']<=0:
@@ -349,11 +354,13 @@ def advance_wear(cfg, cohorts, ref_w, start, end, q=None):
         if c['d']<=cfg['retention_mm']:
             c['removed_kg']=c.get('removed_kg',0.)+cohort_mass(c)
             c['n']=0
-    return wear
+    return wear,produced
 
 
 def simulate_wear(cfg:dict) -> dict:
     validate(cfg)
+    cfg=deepcopy(cfg)
+    cfg.pop('_material_state',None)
     base_q=throughput(cfg)["product_tph"]
     cohorts=initial_cohorts(cfg)
     if not cohorts:raise ValueError("Нужно добавить хотя бы одну фракцию мелющих тел")
@@ -395,7 +402,9 @@ def simulate_wear(cfg:dict) -> dict:
         quality=quality_at(config_at_time(cfg,t0),cohorts,samples=1)
         Q=quality['product_tph']
         row=snapshot(cohorts,cfg,t0,production_sum,loss_sum,Q)
-        row.update(clog_fraction=quality['clog_fraction'],requested_product_tph=quality['requested_product_tph'])
+        row.update(clog_fraction=quality['clog_fraction'],requested_product_tph=quality['requested_product_tph'],
+                   material_hold_t=quality['material_hold_t'],retained_t=quality['retained_t'],
+                   actual_feed_tph=quality['mill_feed_tph'],quality_available=quality['quality_available'])
         hist.append(row)
         dh,mh=fractions_at(cohorts,t0)
         diam_history.append(dh)
@@ -405,8 +414,9 @@ def simulate_wear(cfg:dict) -> dict:
             break
         t1=times[index+1]
         dt=t1-t0
-        loss_sum+=advance_wear(cfg,cohorts,w_ref,t0,t1,Q)
-        production_sum+=Q*dt
+        worn,produced=advance_wear(cfg,cohorts,w_ref,t0,t1)
+        loss_sum+=worn
+        production_sum+=produced
     # строка на каждую исходную фракцию: накопленные массы, а не только первый cohort
     result=[]
     for c in cohorts:
@@ -417,11 +427,12 @@ def simulate_wear(cfg:dict) -> dict:
                        "Истирание, т":c["cumulative_loss_kg"]/1000,"Выбраковано, т":c.get("removed_kg",0)/1000,
                        "Износ, %":(1-final/max(initial,1e-9))*100,
                        "Партия":c.get("batch",0),"Количество, шт":c["n"]})
-    return {"config":cfg,"rows":hist,"cohorts":cohorts,"cohort_results":result,
+    return {"config":{k:v for k,v in cfg.items() if k!='_material_state'},"material_state":cfg.get('_material_state'),"rows":hist,"cohorts":cohorts,"cohort_results":result,
             "initial_media_t":initial_mass/1000,"total_wear_t":loss_sum/1000,"reload_events":events,
             "diameter_history":diam_history,"fraction_mass_history":fraction_mass_history,
             "coefficient_history":coefficient_history,
             "throughput":{**throughput(cfg),"requested_product_tph":base_q,"product_tph":hist[-1]['Производительность, т/ч'],
+                          "mill_feed_tph":hist[-1]['actual_feed_tph'],
                           "average_product_tph":(production_sum/horizon if horizon>0 else hist[-1]['Производительность, т/ч']),
                           "total_production_t":production_sum}}
 
@@ -536,16 +547,19 @@ def operating_bond_index(power_kw:float,product_tph:float,f80_um:float,p80_um:fl
     denom=10*(1/math.sqrt(p80_um)-1/math.sqrt(f80_um))
     return (power_kw/product_tph)/denom if denom>0 else None
 
-def quality_at(cfg:dict, cohorts:list[dict], samples:int=14) -> dict:
+def quality_at(cfg:dict, cohorts:list[dict], samples:int=14, *, state=None) -> dict:
     """Единый пространственный расчёт для графиков, симуляций и оптимизации."""
     if isinstance(samples,bool) or not isinstance(samples,int) or samples < 1:
         raise ValueError('Количество проб должно быть положительным целым числом')
     infos=chamber_info(cfg,cohorts)
     request=throughput(cfg)
-    result=spatial.profile(cfg,infos,request['mill_feed_tph'],mass_kg,MATERIALS)
+    state=state if state is not None else cfg.get('_material_state')
+    if state is None:
+        state=transient.initial_state(cfg,infos,request['mill_feed_tph'],mass_kg,MATERIALS)
+    result=transient.snapshot(cfg,infos,request['mill_feed_tph'],mass_kg,MATERIALS,state)
     points=result['points']
     product=result['product']
-    available=product is not None and result['gross_tph']>0
+    available=product is not None and result['gross_tph']>1e-9
     effective=result['gross_tph']/(1+cfg['recycle_ratio'])
     active_length=sum(z['length_m'] for z in infos)
     sample_pts=[]
@@ -576,9 +590,9 @@ def quality_at(cfg:dict, cohorts:list[dict], samples:int=14) -> dict:
                 blaine_proxy=spatial.blaine(product,cfg) if available else 0.,
                 quality_available=available,product_tph=effective,
                 requested_product_tph=request['product_tph'],
-                mill_feed_tph=result['gross_tph'],clog_fraction=result['clog_fraction'],
-                screen_capacity_tph=result['screen_capacity_tph'],
-                retained_t=result['retained_t'],material_hold_t=result['material_hold_t'],
+                mill_feed_tph=result['feed_tph'],mill_out_tph=result['gross_tph'],clog_fraction=result['clog_fraction'],
+                screen_capacity_tph=result['screen_capacity_tph'],screen_flow_tph=result['screen_flow_tph'],
+                retained_t=result['retained_t'],material_hold_t=result['material_hold_t'],chamber_hold_t=result['chamber_hold_t'],
                 residence_min=60*result['material_hold_t']/result['gross_tph'] if available else 0.,
                 spatial_profile=points,chambers=infos)
 
@@ -594,7 +608,7 @@ def quality_over_time(cfg:dict, run:dict, max_points:int=16)->list[dict]:
     data.append({"Наработка, ч":0.,"R0.08, %":q["r008"],"R0.045, %":q["r0045"],
                  "Блейн-прокси, см²/г":q["blaine_proxy"]})
     h=run["rows"][-1]["hours"]
-    q=quality_at(config_at_time(cfg,h),run["cohorts"])
+    q=quality_at(config_at_time(cfg,h),run["cohorts"],state=run.get('material_state'))
     data.append({"Наработка, ч":h,"R0.08, %":q["r008"],"R0.045, %":q["r0045"],
                  "Блейн-прокси, см²/г":q["blaine_proxy"]})
     return data

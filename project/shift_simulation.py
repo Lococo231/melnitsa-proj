@@ -85,8 +85,8 @@ def _install_manual(cfg: dict, cohorts: list[dict], when: float) -> None:
                         'cumulative_loss_kg': 0.})
 
 
-def _wear_step(cfg: dict, cohorts: list[dict], ref_w: float, start: float, end: float) -> None:
-    advance_wear(cfg,cohorts,ref_w,start,end)
+def _wear_step(cfg: dict, cohorts: list[dict], ref_w: float, start: float, end: float):
+    return advance_wear(cfg,cohorts,ref_w,start,end)
 
 
 def _quality_row(cfg: dict, cohorts: list[dict], hour: float) -> dict:
@@ -103,6 +103,7 @@ def _calculate(cfg: dict, ticks: list[float], observed: set[float],
                ref_w: float, cohorts: list[dict], start: float = 0.,
                action: dict | None = None, stop_at_first_bad: bool = False,
                save_states: bool = False):
+    cfg = deepcopy(cfg)
     results = []
     states = {}
     ticks = sorted({canonical_hour(t) for t in ticks if canonical_hour(t) >= canonical_hour(start)})
@@ -116,7 +117,7 @@ def _calculate(cfg: dict, ticks: list[float], observed: set[float],
             entry = _quality_row(cfg, cohorts, t)
             results.append(entry)
             if save_states:
-                states[t] = deepcopy(cohorts)
+                states[t] = (deepcopy(cohorts),deepcopy(cfg.get('_material_state')))
             if stop_at_first_bad and not entry['ok']:
                 return results, states
         if i < len(ticks)-1:
@@ -294,7 +295,7 @@ def simulate_shifts(cfg: dict, optimize: bool = True,
     # Вмешательство при первой предшествующей точке; если t=0 не в норме,
     # действие предлагается до запуска. Время всегда лежит на расчётной сетке.
     when = base_rows[max(0, idx-1)]['hour']
-    start_cohorts = deepcopy(base_states[when])
+    start_cohorts, material_state = deepcopy(base_states[when])
     remaining = [t for t in grid if t >= when]
     # Проверяем качество на каждом из предусмотренных контрольных моментов.
     observed = {r['hour'] for r in base_rows if r['hour'] >= when}
@@ -306,7 +307,7 @@ def simulate_shifts(cfg: dict, optimize: bool = True,
     coarse_observed = set(all_observed[::stride]) | {all_observed[0],all_observed[-1]}
     if len(all_observed)>1:
         coarse_observed.add(all_observed[1])
-    shadow = {**cfg, 'manual_reloads': [r for r in cfg.get('manual_reloads', [])
+    shadow = {**cfg, '_material_state':material_state, 'manual_reloads': [r for r in cfg.get('manual_reloads', [])
                                        if canonical_hour(r['hour']) > when]}
     shortlist = []
     for n, action in enumerate(_candidates(cfg, start_cohorts, when)):

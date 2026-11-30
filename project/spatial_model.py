@@ -120,6 +120,7 @@ def profile(cfg, infos, gross, mass_kg, materials):
     hold_ref = float(cfg['material_hold_t'])
     x0 = 0.
     points = []
+    stocks = []
     retained = 0.
     total_hold = 0.
     blocked = False
@@ -146,6 +147,7 @@ def profile(cfg, infos, gross, mass_kg, materials):
                 comp = (hold/hold.sum()).tolist() if hold.sum()>0 else None
                 if screen:
                     retained = float(np.dot(hold,1-passing))
+            stocks.append(np.zeros(N) if hold is None else hold)
             points.append(dict(position_m=x0+(j+1)*z['length_m']/k,chamber=z['chamber'],fractions=comp,
                                fill_j=float(fill[j]),media=[dict(diameter_mm=float(c['d']),mass_t=float(m)/1000) for c,m in zip(sub,mass[j])]))
         x0 += z['length_m']+cfg['mills'][0]['diaphragm_m']
@@ -157,7 +159,7 @@ def profile(cfg, infos, gross, mass_kg, materials):
     max_hold = hold_ref*parameter(cfg,'hold_limit_factor',2.,1.,20.)
     scale = 0. if blocked else min(screen_scale,max_hold/max(total_hold,1e-12),1.)
     z = a*scale/(1+a*scale) if not blocked else (1. if len(infos)==2 else 0.)
-    return dict(points=points,product=(flow/flow.sum()).tolist() if flow.sum()>0 and not blocked else None,
+    return dict(points=points,stocks_t=(np.array(stocks)*scale).tolist(),product=(flow/flow.sum()).tolist() if flow.sum()>0 and not blocked else None,
                 gross_tph=gross*scale,clog_fraction=z,screen_capacity_tph=clean*(1-z) if len(infos)==2 else None,
                 retained_t=retained*scale,material_hold_t=total_hold*scale,blocked=blocked)
 
@@ -217,7 +219,7 @@ fJ = min(1,J/0,30) exp(−((J−0,30)/0,20)²).
 <h3>Баланс материала</h3>
 <p>dMᵢ/dt = Fвхᵢ − vᵢ Mᵢ − Sᵢ Mᵢ + Σⱼ&lt;ᵢ BᵢⱼSⱼMⱼ.
 Bᵢⱼ ∝ 0,55^(i−j−1), нормировка по дочерним классам. Последний класс не дробится.
-В текущей версии dM/dt = 0; Mᵢ = (Fвхᵢ + ΣBᵢⱼSⱼMⱼ)/(vᵢ+Sᵢ);
+Неявный шаг h: Mᵢⁿ⁺¹ = (Mᵢⁿ/h + Fвхᵢ + ΣBᵢⱼSⱼMⱼⁿ⁺¹)/(1/h+vᵢ+Sᵢ);
 Fвыхᵢ = vᵢMᵢ. v = Qзад/Нₖ (1/ч), Hₖ — доля опорного запаса по объёму зоны.
 В следующую зону передаётся выходной поток предыдущей.</p>
 <h3>Перегородка и выпуск</h3>
@@ -225,10 +227,13 @@ Fвыхᵢ = vᵢMᵢ. v = Qзад/Нₖ (1/ч), Hₖ — доля опорно�
 Классы ≥10 мм не проходят. Hзадерж = Σ(1−Pᵢ)Mᵢ.
 a = k Hзадерж/(0,1Hопор); z = a u/(1+a u), u = Qфакт/Qзад;
 Qфакт ≤ Qчист(1−z). Qчист = 100 т/ч, k = 1 — предварительные параметры.
-u ограничивается положительным корнем u(1+a u) = Qчист/Qзад и пределом запаса 2Hопор.
-При невозможном стационарном балансе выпуск равен нулю.
-Показатель z — равновесная оценка, не динамика засорения; автоматическое уменьшение подачи
-при неизменной опорной скорости транспорта — допущение модели.</p>
+Равновесный корень u(1+a u) = Qчист/Qзад используется только для начального состояния.
+Далее dz/dt = kс k Hзадерж/(0,1Hопор)(1−z) − kс z, kс = 0,5 ч⁻¹.
+При фиксированном запасе на подшаге znew = zeq+(zold−zeq)exp(−(kз+kс)h).
+Сумма потоков через сито ограничивается численно. Переполнение ячеек вытесняет материал назад
+в пределах той же камеры, вход ограничивается при достижении предела запаса 2Hопор.
+Баланс: ΣMnew−ΣMold = (Qвх−Qвых)h. До восьми неявных подшагов на шаг износа;
+при длительном шаге разрешение быстрых переходов ограничено.</p>
 <h3>Качество и удельная поверхность</h3>
 <p>R(s) = 100 Σ cᵢwᵢ(s); внутри класса w = clip(log(dверх/s)/log(dверх/dниз),0,1).
 Sгеом = 6 Σ cᵢ/(ρdᵢ), м²/кг, dᵢ в м; Блейн ≈ 10 kB Sгеом, см²/г.
