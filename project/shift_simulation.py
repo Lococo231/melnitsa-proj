@@ -16,7 +16,7 @@ from math import ceil, isfinite
 from model import (MATERIALS, chamber_info, cohort_mass, config_at_time,
                    initial_cohorts, make_weights, mass_kg, quality_at,
                    throughput_at, validate, piece_count, mass_for_count_t,
-                   canonical_hour)
+                   canonical_hour, advance_wear)
 from production_planning import PROFILES, profile_name, assessments
 
 METRIC_KEYS = ('r008', 'r0045', 'blaine_proxy')
@@ -86,36 +86,16 @@ def _install_manual(cfg: dict, cohorts: list[dict], when: float) -> None:
 
 
 def _wear_step(cfg: dict, cohorts: list[dict], ref_w: float, start: float, end: float) -> None:
-    if end <= start or not cohorts:
-        return
-    infos = chamber_info(cfg, cohorts)
-    weights = make_weights(cfg, cohorts, infos)
-    total = sum(weights)
-    if total <= 1e-12:
-        return
-    q = throughput_at(cfg, start)
-    # Та же удельная модель износа, что в model.simulate_wear.
-    interval_kg = q * (end-start) * cfg['wear_g_t'] / 1000 * total / ref_w
-    for c, w in zip(cohorts, weights):
-        if w <= 0 or c['n'] <= 0:
-            continue
-        old = cohort_mass(c)
-        lost = min(old, interval_kg * w/total)
-        c['cumulative_loss_kg'] += lost
-        new = max(0., old-lost)
-        c['d'] = c['d0']*(new/max(c['initial_kg'], 1e-12))**(1/3)
-        if c['d'] < cfg['retention_mm']:
-            c['removed_kg'] = c.get('removed_kg', 0.) + cohort_mass(c)
-            c['n'] = 0.
+    advance_wear(cfg,cohorts,ref_w,start,end)
 
 
 def _quality_row(cfg: dict, cohorts: list[dict], hour: float) -> dict:
     q = quality_at(config_at_time(cfg, hour), cohorts, samples=2)
-    tph = throughput_at(cfg, hour)
+    tph = q['product_tph']
     report = assessments(cfg, q, tph)
     return {'hour': float(hour), 'r008': float(q['r008']),
             'r0045': float(q['r0045']), 'blaine_proxy': float(q['blaine_proxy']),
-            'throughput': tph, 'ok': all(x['ok'] for x in report),
+            'throughput': tph, 'clog_fraction': q['clog_fraction'], 'quality_available': q['quality_available'], 'ok': all(x['ok'] for x in report),
             'violations': [x['label'] for x in report if not x['ok']]}
 
 

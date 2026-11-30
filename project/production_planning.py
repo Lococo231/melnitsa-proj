@@ -56,16 +56,17 @@ def assessments(cfg: dict, quality: dict, q_tph: float | None = None) -> list[di
     for key, rule in profile.items():
         actual = float(quality[key])
         lo, hi = rule.get('min'), rule.get('max')
-        ok = ((lo is None or actual >= lo - 1e-10) and
+        ok = (quality.get('quality_available',True) and (lo is None or actual >= lo - 1e-10) and
               (hi is None or actual <= hi + 1e-10))
         result.append(dict(key=key, label=QUALITY_NAMES[key], value=actual,
                            minimum=lo, maximum=hi, ok=ok))
+    q_tph = quality.get('product_tph',q_tph)
     if q_tph is None:
         q_tph = throughput_at(cfg, float(cfg.get('horizon_h', 0)))
     target = float(cfg.get('target_product_tph', throughput_at(cfg, 0)))
     result.append(dict(key='throughput', label='Производительность, т/ч',
                        value=float(q_tph), minimum=target, maximum=None,
-                       ok=q_tph >= target - 1e-10))
+                       ok=quality.get('quality_available',True) and q_tph >= target - 1e-10))
     return result
 
 
@@ -126,8 +127,7 @@ def plan_reload(cfg: dict, run: dict, max_fill: float = 0.40) -> dict:
     """Перебор долей восстановления массы на КОНЕЦ горизонта.
 
     Повторный запуск simulate_wear не нужен: проверяется оперативная догрузка
-    в текущие изношенные когорты, без исторической фальсификации. Q задано
-    извне; программа НЕ моделирует его прирост и не гарантирует сохранение Q.
+    в текущие изношенные когорты, без исторической фальсификации. Q ограничено пространственной моделью; сохранение Q в будущем не гарантируется.
     """
     finish = float(cfg['horizon_h'])
     operating_cfg = config_at_time(cfg, finish)

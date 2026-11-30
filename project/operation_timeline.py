@@ -160,7 +160,7 @@ def _runtime_quality_config(cfg: dict, hour: float) -> dict:
 def _config_row(cfg: dict, cohorts: list[dict], hour: float, reference: float,
                 wear_cumulative_t: float) -> dict:
     q = quality_at(_runtime_quality_config(cfg, hour), cohorts, samples=2)
-    speed = throughput_at(cfg, hour)
+    speed = q['product_tph']
     checks = assessments(cfg, q, speed)
     profile = profile_name(cfg)
     row = {'hour': hour, 'profile': profile, 'r008': float(q['r008']),
@@ -173,7 +173,8 @@ def _config_row(cfg: dict, cohorts: list[dict], hour: float, reference: float,
            'rpm': float(cfg['mills'][0]['rpm']),
            'diameter_m': float(cfg['mills'][0]['diameter_m']),
            'power_kw': float(cfg['mills'][0]['power_kw']),
-           'fresh_feed_tph': speed}
+           'fresh_feed_tph': throughput_at(cfg,hour),
+           'clog_fraction': q['clog_fraction'], 'quality_available': q['quality_available']}
     for key, _ in METRICS:
         bounds = PROFILES[profile].get(key, {})
         row[key + '_minimum'] = bounds.get('min')

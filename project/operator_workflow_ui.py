@@ -26,6 +26,7 @@ import workflow_ui
 import workspace_ui
 import timeline_ui
 from operator_export import save_selected_export
+from spatial_model import FORMULAS
 
 SIM_KEYS = {
     'sim0': ('r008', 'R0,08', '%'),
@@ -505,6 +506,10 @@ def install(MillWindow):
             page1 = QTextBrowser()
             page1.setHtml(HTML_HELP)
             tabs.addTab(page1, 'Справка')
+            formulas = QTextBrowser()
+            formulas.setOpenExternalLinks(True)
+            formulas.setHtml(FORMULAS)
+            tabs.addTab(formulas, 'Формулы модели')
             cross = QWidget()
             cl = QVBoxLayout(cross)
             cl.addWidget(QLabel('Анимация движения мелющих тел в поперечном разрезе барабана.'))

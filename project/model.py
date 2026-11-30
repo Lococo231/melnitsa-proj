@@ -10,6 +10,8 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+import spatial_model as spatial
+
 MATERIALS = {
     "Сталь": {"rho": 7850.0, "k": 1.00, "grind": 1.00},
     "Высокохромистый чугун": {"rho": 7600.0, "k": 0.67, "grind": 1.08},
@@ -52,7 +54,9 @@ def default_config() -> dict:
         wear_g_t=90.0, delta=0.0, wear_ref_rpm_fraction=0.76,
         power_exponent=0.45, speed_exponent=0.7, loading_exponent=0.35, feed_coarseness_exponent=0.2, hardness_exponent=0.25,
         retention_mm=7.0, wear_reference_fill=0.30,
-        breakage_k=2.80, fines_attrition_k=0.12, lab_blaine_base=1500., lab_blaine_scale=30.,
+        selection_rate_h=30., fines_attrition_rate_h=1.2,
+        segregation_strength=.65, segregation_width=.22, segregation_tau_h=12.,
+        screen_capacity_tph=100., screen_clog_ratio=1., blaine_calibration=1.,
         horizon_h=1000., step_h=10., reload_threshold_pct=3.0,
         manual_reloads=[]
     )
@@ -315,6 +319,39 @@ def snapshot(cohorts:list[dict], cfg:dict, t:float, cumulative_prod:float, cumul
     return d
 
 
+def advance_wear(cfg, cohorts, ref_w, start, end, q=None):
+    """Общий закон износа для всех симуляций; возвращает истёртую массу, кг."""
+    dt=end-start
+    if dt<=0 or not cohorts or cfg['mills'][0]['rpm']<=0:
+        return 0.
+    if q is None:
+        q=quality_at(config_at_time(cfg,start),cohorts,samples=1)['product_tph']
+    contact=spatial.parameter(cfg,'wear_contact_fraction',.1,0,1)
+    reference_q=spatial.parameter(cfg,'wear_contact_reference_tph',72.,0,20000)
+    tau=spatial.parameter(cfg,'segregation_tau_h',12.,.01,10000)
+    weights=make_weights(cfg,cohorts,chamber_info(cfg,cohorts))
+    wear=0.
+    for c,w in zip(cohorts,weights):
+        if w<=0 or c['n']<=0:
+            continue
+        old=cohort_mass(c)
+        if old<=0:
+            continue
+        old_d=c['d']
+        loss=min(old,((1-contact)*q+contact*reference_q)*dt*cfg['wear_g_t']/1000*w/ref_w)
+        c['cumulative_loss_kg']+=loss
+        wear+=loss
+        c['d']=old_d*(max(0.,old-loss)/old)**(1/3)
+        # Точное решение релаксации при линейном изменении D за интервал.
+        delta_d=old_d-c['d']
+        decay=math.exp(-dt/tau)
+        c['seg_d']=c['d']+delta_d*tau/dt*(-math.expm1(-dt/tau))+(c.get('seg_d',old_d)-old_d)*decay
+        if c['d']<=cfg['retention_mm']:
+            c['removed_kg']=c.get('removed_kg',0.)+cohort_mass(c)
+            c['n']=0
+    return wear
+
+
 def simulate_wear(cfg:dict) -> dict:
     validate(cfg)
     base_q=throughput(cfg)["product_tph"]
@@ -355,7 +392,11 @@ def simulate_wear(cfg:dict) -> dict:
             cohorts.append({**row,"initial_t":actual_t,"id":len(cohorts),"batch":scheduled_index,"n":number,"d":row["diameter_mm"],"d0":row["diameter_mm"],"initial_kg":actual_t*1000,"cumulative_loss_kg":0})
             events.append({"hour":t0,**row,"tons":actual_t,"count":number})
         # Every boundary snapshot is post-event, including 0 and the horizon.
-        hist.append(snapshot(cohorts,cfg,t0,production_sum,loss_sum,throughput_at(cfg,t0)))
+        quality=quality_at(config_at_time(cfg,t0),cohorts,samples=1)
+        Q=quality['product_tph']
+        row=snapshot(cohorts,cfg,t0,production_sum,loss_sum,Q)
+        row.update(clog_fraction=quality['clog_fraction'],requested_product_tph=quality['requested_product_tph'])
+        hist.append(row)
         dh,mh=fractions_at(cohorts,t0)
         diam_history.append(dh)
         fraction_mass_history.append(mh)
@@ -364,25 +405,7 @@ def simulate_wear(cfg:dict) -> dict:
             break
         t1=times[index+1]
         dt=t1-t0
-        Q=throughput_at(cfg,t0)
-        infos=chamber_info(cfg,cohorts)
-        wts=make_weights(cfg,cohorts,infos)
-        # dM = Q*dt * GMCR_ref [g/t] /1000 [g/kg] * relative contact area, kg
-        loss_total=Q*dt*cfg["wear_g_t"]/1000*(sum(wts)/w_ref)
-        sum_w=sum(wts)
-        for i,c in enumerate(cohorts):
-            if sum_w<=0 or wts[i]<=0:continue
-            old=cohort_mass(c)
-            loss=min(old,loss_total*wts[i]/sum_w)
-            new=max(0.0,old-loss)
-            c["cumulative_loss_kg"]+=loss
-            loss_sum+=loss
-            c["d"]=c["d0"]*(new/max(c["initial_kg"],1e-12))**(1/3)
-            if c["d"]<cfg["retention_mm"]:
-                # Учтём остаток выбракованной партии отдельно от истирания.
-                rem=cohort_mass(c)
-                c["removed_kg"]=c.get("removed_kg",0)+rem
-                c["n"]=0
+        loss_sum+=advance_wear(cfg,cohorts,w_ref,t0,t1,Q)
         production_sum+=Q*dt
     # строка на каждую исходную фракцию: накопленные массы, а не только первый cohort
     result=[]
@@ -398,7 +421,8 @@ def simulate_wear(cfg:dict) -> dict:
             "initial_media_t":initial_mass/1000,"total_wear_t":loss_sum/1000,"reload_events":events,
             "diameter_history":diam_history,"fraction_mass_history":fraction_mass_history,
             "coefficient_history":coefficient_history,
-            "throughput":{**throughput(cfg),"average_product_tph":(production_sum/horizon if horizon>0 else base_q),
+            "throughput":{**throughput(cfg),"requested_product_tph":base_q,"product_tph":hist[-1]['Производительность, т/ч'],
+                          "average_product_tph":(production_sum/horizon if horizon>0 else hist[-1]['Производительность, т/ч']),
                           "total_production_t":production_sum}}
 
 
@@ -513,65 +537,50 @@ def operating_bond_index(power_kw:float,product_tph:float,f80_um:float,p80_um:fl
     return (power_kw/product_tph)/denom if denom>0 else None
 
 def quality_at(cfg:dict, cohorts:list[dict], samples:int=14) -> dict:
-    """Демонстрационная кинетическая схема; не выдаёт лабораторный результат без калибровки."""
-    if isinstance(samples, bool) or not isinstance(samples, int) or samples < 1:
+    """Единый пространственный расчёт для графиков, симуляций и оптимизации."""
+    if isinstance(samples,bool) or not isinstance(samples,int) or samples < 1:
         raise ValueError('Количество проб должно быть положительным целым числом')
     infos=chamber_info(cfg,cohorts)
-    Q=throughput(cfg)["mill_feed_tph"]
-    residence_min=60*cfg["material_hold_t"]/Q
-    total_v=sum(z["volume_m3"] for z in infos)
-    total_L=sum(z["length_m"] for z in infos)
-    comps=[100*x/sum(cfg["feed_fraction"]) for x in cfg["feed_fraction"]]
-    pts=[dict(position_m=0.0,comp=comps.copy())]
-    x=0.0
-    grain_dist=[fragmentation(i) for i in range(10)]
-    for z_index,z in enumerate(infos):
-        if z_index:
-            x+=cfg["mills"][0]["diaphragm_m"]
-            pts.append(dict(position_m=x,comp=comps.copy(),drum=1,chamber=z["chamber"]))
-        fraction=z["volume_m3"]/total_v
-        # Preserve the original default-14 integration grid for every caller.
-        # Displaying fewer/more samples must never change the product quality.
-        steps=max(30,math.ceil(14*z["length_m"]/total_L)*5)
-        tm=residence_min*fraction
-        sub=z["cohorts"]
-        crit=42.3/math.sqrt(z["diameter_m"])
-        speed=gauss(z["rpm"]/crit,0.76,0.21)
-        loading=gauss(z["fill_j"],0.30,0.20)
-        attr_mass=sum(cohort_mass(c)*gauss(c["d"],22,12) for c in sub)/max(sum(cohort_mass(c) for c in sub),1e-9)
-        # Коэффициенты зависят от состояния камеры, но не от осевого шага.
-        rates = []
-        for i in range(9):
-            eff=media_impact(sub,MID[i])
-            rate=cfg["breakage_k"]*eff*speed*loading*cfg["grindability"]*(.65 if MID[i]<.63 else 1.0)
-            if MID[i]<.08:
-                rate+=cfg.get("fines_attrition_k",0.0)*attr_mass*speed*loading*cfg["grindability"]
-            rates.append(max(0.,rate))
-        for j in range(steps):
-            timestep=tm/steps
-            for i in range(9):
-                rate=rates[i]
-                br=min(comps[i],comps[i]*(1-math.exp(-rate*timestep)))
-                comps[i]-=br
-                for k in range(i+1,10):comps[k]+=br*grain_dist[i][k]
-            x+=z["length_m"]/steps
-            pts.append(dict(position_m=x,comp=comps.copy(),drum=z["drum"],chamber=z["chamber"]))
+    request=throughput(cfg)
+    result=spatial.profile(cfg,infos,request['mill_feed_tph'],mass_kg,MATERIALS)
+    points=result['points']
+    product=result['product']
+    available=product is not None and result['gross_tph']>0
+    effective=result['gross_tph']/(1+cfg['recycle_ratio'])
+    active_length=sum(z['length_m'] for z in infos)
     sample_pts=[]
     for i in range(samples):
-        pos=(cfg["mills"][0]["length_m"]/2 if samples == 1 else
-             0.25+i*(max(0.3,cfg["mills"][0]["length_m"]-0.5))/(samples-1))
-        p=min(pts,key=lambda r:abs(r["position_m"]-pos))
+        x=active_length*(i+.5)/samples
+        offset=0.
+        for z in infos:
+            if x<=z['length_m'] or z is infos[-1]:
+                pos=offset+min(x,z['length_m'])
+                chamber=z['chamber']
+                break
+            x-=z['length_m']
+            offset+=z['length_m']+cfg['mills'][0]['diaphragm_m']
+        comp=spatial.interpolate(points,chamber,pos)
         sample_pts.append({"Точка":i+1,"Расстояние по камерам, м":round(pos,3),
-                           "Барабан":p.get("drum",1),"Камера":p.get("chamber",1),
-                           **{f"R{s:g}, %":round(cumulative_residue(p["comp"],s),3) for s in sorted(cfg.get("sieves_mm",SIEVES),reverse=True)}})
-    final=pts[-1]["comp"]
-    f80=size_at_pass_percent(cfg["feed_fraction"])
-    p80=size_at_pass_percent(final)
-    op_wi=operating_bond_index(cfg["mills"][0]["power_kw"],throughput(cfg)["product_tph"],f80,p80)
-    return {"samples":sample_pts,"product_fractions":final,"f80_um":f80,"p80_um":p80,"operating_wi_kwh_t":op_wi,"r008":cumulative_residue(final,.08),
-            "r0045":cumulative_residue(final,.045),
-            "blaine_proxy":cfg["lab_blaine_base"]+cfg["lab_blaine_scale"]*final[-1],
-            "residence_min":residence_min,"chambers":infos}
+                           "Барабан":1,"Камера":chamber,
+                           **{f"R{s:g}, %":round(spatial.residue(comp,s),3) if comp is not None else None
+                              for s in sorted(cfg.get("sieves_mm",SIEVES),reverse=True)}})
+    f80=size_at_pass_percent(cfg['feed_fraction'])
+    final=spatial.collapse(product) if available else [0.]*len(CLASSES)
+    p80=size_at_pass_percent(final) if available else 0.
+    op_wi=operating_bond_index(cfg['mills'][0]['power_kw'],effective,f80,p80)
+    # Конечные штрафные показатели сохраняют совместимость старых таблиц и поиска.
+    # При отсутствии выпуска quality_available=False, это НЕ измерения цемента.
+    return dict(samples=sample_pts,product_fractions=final,f80_um=f80,p80_um=p80,
+                operating_wi_kwh_t=op_wi,r008=spatial.residue(product,.08) if available else 100.,
+                r0045=spatial.residue(product,.045) if available else 100.,
+                blaine_proxy=spatial.blaine(product,cfg) if available else 0.,
+                quality_available=available,product_tph=effective,
+                requested_product_tph=request['product_tph'],
+                mill_feed_tph=result['gross_tph'],clog_fraction=result['clog_fraction'],
+                screen_capacity_tph=result['screen_capacity_tph'],
+                retained_t=result['retained_t'],material_hold_t=result['material_hold_t'],
+                residence_min=60*result['material_hold_t']/result['gross_tph'] if available else 0.,
+                spatial_profile=points,chambers=infos)
 
 
 def quality_over_time(cfg:dict, run:dict, max_points:int=16)->list[dict]:
