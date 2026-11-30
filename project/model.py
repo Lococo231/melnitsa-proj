@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import math
+import numpy as np
 from dataclasses import dataclass
 from typing import Any
 
@@ -295,15 +296,49 @@ def fractions_at(cohorts:list[dict], hours:float)->tuple[dict,dict]:
     return diam,mass
 
 
+def wear_rates(cfg, cohorts, infos, reference_weight, product_tph, state=None):
+    """Контактный и абразивный износ каждой партии, кг/ч.
+
+    Запас материала в ячейках взвешивается по фактическому распределению
+    массы данной партии; равномерный опорный запас даёт множитель 1.
+    """
+    if reference_weight <= 0:
+        raise ValueError('Опорный вес износа должен быть положительным')
+    weights = np.asarray(make_weights(cfg, cohorts, infos), dtype=float)
+    exposure = np.ones(len(cohorts))
+    if state is not None:
+        stocks = transient._stocks(state, infos)
+        total_v = sum(z['volume_m3'] for z in infos)
+        hold_ref = float(cfg['material_hold_t'])
+        indices = {id(c): i for i,c in enumerate(cohorts)}
+        offset = 0
+        for info in infos:
+            x, sub, mass, _ = spatial.zone_charge(cfg, info, mass_kg, MATERIALS)
+            k = len(x)
+            target = hold_ref * info['volume_m3'] / total_v / k
+            relative = stocks[offset:offset+k].sum(axis=1) / target
+            if sub:
+                averages = relative @ mass / np.maximum(mass.sum(axis=0), 1e-12)
+                for c, value in zip(sub, averages):
+                    exposure[indices[id(c)]] = value
+            offset += k
+    contact = spatial.parameter(cfg,'wear_contact_fraction',.1,0,1)
+    reference_q = spatial.parameter(cfg,'wear_contact_reference_tph',72.,0,20000)
+    return (cfg['wear_g_t']/1000 * weights/reference_weight *
+            ((1-contact)*max(0.,product_tph)*exposure + contact*reference_q))
+
+
 def coefficient_at(cfg:dict, cohorts:list[dict], W_ref:float, hours:float)->dict:
-    """Расчётная удельная потеря каждой фракции, г/т продукта на текущем шаге."""
-    infos=chamber_info(cfg,cohorts)
-    weights=make_weights(cfg,cohorts,infos)
+    """Расчётный удельный расход (г/т выпуска); при нулевом выпуске не определён."""
+    state=cfg.get('_material_state')
+    q=(state['last_out_tph']/(1+cfg['recycle_ratio']) if state is not None
+       else throughput_at(cfg,hours))
+    rates=wear_rates(cfg,cohorts,chamber_info(cfg,cohorts),W_ref,q,state)
     out={"Наработка, ч":hours}
-    for c,w in zip(cohorts,weights):
+    for c,w in zip(cohorts,rates):
         key=f"Б{c['drum']}К{c['chamber']} · {c['type']} · {c['material']} · Ø{c['d0']:g}"
-        out[key]=out.get(key,0)+cfg["wear_g_t"]*w/W_ref
-    out["Вся загрузка, г/т"]=sum(cfg["wear_g_t"]*w/W_ref for w in weights)
+        out[key]=out.get(key,0)+float(w)*1000/q if q>1e-12 else float('nan')
+    out["Вся загрузка, г/т"]=float(rates.sum())*1000/q if q>1e-12 else float('nan')
     return out
 
 
@@ -331,19 +366,17 @@ def advance_wear(cfg, cohorts, ref_w, start, end):
     cfg['_material_state']=state
     produced=gross_produced/(1+cfg['recycle_ratio'])
     q=produced/dt
-    contact=spatial.parameter(cfg,'wear_contact_fraction',.1,0,1)
-    reference_q=spatial.parameter(cfg,'wear_contact_reference_tph',72.,0,20000)
     tau=spatial.parameter(cfg,'segregation_tau_h',12.,.01,10000)
-    weights=make_weights(cfg,cohorts,infos)
+    rates=wear_rates(cfg,cohorts,infos,ref_w,q,state)
     wear=0.
-    for c,w in zip(cohorts,weights):
+    for c,w in zip(cohorts,rates):
         if w<=0 or c['n']<=0:
             continue
         old=cohort_mass(c)
         if old<=0:
             continue
         old_d=c['d']
-        loss=min(old,((1-contact)*q+contact*reference_q)*dt*cfg['wear_g_t']/1000*w/ref_w)
+        loss=min(old,float(w)*dt)
         c['cumulative_loss_kg']+=loss
         wear+=loss
         c['d']=old_d*(max(0.,old-loss)/old)**(1/3)
