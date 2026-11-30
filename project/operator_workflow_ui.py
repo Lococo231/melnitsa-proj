@@ -683,6 +683,8 @@ def install(MillWindow):
         _hide_helper_headings(self)
         _add_help_menu(self)
         _add_export_menu(self)
+        from model_inspection_ui import install_menu
+        install_menu(self)
         _build_segment_ui(self)
         # clearer tab texts, keep essence and remove numeric prefixes.
         for idx, text in ((0, 'Обзор'), (1, 'Контроль помола'), (2, 'Мелющие тела'),

@@ -65,11 +65,13 @@ def show_help_dialog(parent, title: str, message: str):
     """Обычное диалоговое окно, а не системное уведомление со звуком."""
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
-    dialog.setMinimumWidth(420)
+    dialog.resize(680, 550)
     layout = QVBoxLayout(dialog)
-    label = QLabel(message)
-    label.setWordWrap(True)
-    label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    from html import escape
+    from PySide6.QtWidgets import QTextBrowser
+    from spatial_model import FORMULAS
+    label = QTextBrowser()
+    label.setHtml('<h2 style="color:#e3b54b">'+escape(title)+'</h2><p>'+escape(message).replace('\n','<br>')+'</p><hr>'+FORMULAS)
     layout.addWidget(label)
     buttons = QHBoxLayout()
     buttons.addStretch(1)

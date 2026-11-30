@@ -371,6 +371,7 @@ def simulate_wear(cfg:dict) -> dict:
     if w_ref<=0: raise ValueError("Нет мелющих тел выше диаметра выбраковки")
     initial_mass=sum(cohort_mass(c) for c in cohorts)
     hist=[]
+    state_history=[]
     diam_history=[]
     fraction_mass_history=[]
     coefficient_history=[]
@@ -406,6 +407,7 @@ def simulate_wear(cfg:dict) -> dict:
                    material_hold_t=quality['material_hold_t'],retained_t=quality['retained_t'],
                    actual_feed_tph=quality['mill_feed_tph'],quality_available=quality['quality_available'])
         hist.append(row)
+        state_history.append(dict(hour=t0,cohorts=deepcopy(cohorts),material_state=deepcopy(cfg.get('_material_state'))))
         dh,mh=fractions_at(cohorts,t0)
         diam_history.append(dh)
         fraction_mass_history.append(mh)
@@ -429,12 +431,27 @@ def simulate_wear(cfg:dict) -> dict:
                        "Партия":c.get("batch",0),"Количество, шт":c["n"]})
     return {"config":{k:v for k,v in cfg.items() if k!='_material_state'},"material_state":cfg.get('_material_state'),"rows":hist,"cohorts":cohorts,"cohort_results":result,
             "initial_media_t":initial_mass/1000,"total_wear_t":loss_sum/1000,"reload_events":events,
+            "state_history":state_history,"reference_weight":w_ref,
             "diameter_history":diam_history,"fraction_mass_history":fraction_mass_history,
             "coefficient_history":coefficient_history,
             "throughput":{**throughput(cfg),"requested_product_tph":base_q,"product_tph":hist[-1]['Производительность, т/ч'],
                           "mill_feed_tph":hist[-1]['actual_feed_tph'],
                           "average_product_tph":(production_sum/horizon if horizon>0 else hist[-1]['Производительность, т/ч']),
                           "total_production_t":production_sum}}
+
+
+def state_at_hour(run, hour):
+    """Точное состояние на границе или частичный шаг от последнего снимка."""
+    hour=float(hour)
+    if not math.isfinite(hour) or not 0<=hour<=run['rows'][-1]['hours']:
+        raise ValueError('Наработка вне рассчитанного периода')
+    start=next(s for s in reversed(run['state_history']) if s['hour']<=hour)
+    cfg=deepcopy(run['config'])
+    cohorts=deepcopy(start['cohorts'])
+    cfg['_material_state']=deepcopy(start['material_state'])
+    if hour>start['hour']:
+        advance_wear(cfg,cohorts,run['reference_weight'],start['hour'],hour)
+    return config_at_time(cfg,hour),cohorts
 
 
 def recommends(cfg:dict, run:dict) -> list[dict]:
@@ -580,11 +597,18 @@ def quality_at(cfg:dict, cohorts:list[dict], samples:int=14, *, state=None) -> d
                               for s in sorted(cfg.get("sieves_mm",SIEVES),reverse=True)}})
     f80=size_at_pass_percent(cfg['feed_fraction'])
     final=spatial.collapse(product) if available else [0.]*len(CLASSES)
-    p80=size_at_pass_percent(final) if available else 0.
+    p80=0.
+    if available:
+        lo,hi=float(spatial.EDGES[-1]),float(spatial.EDGES[0])
+        for _ in range(45):
+            mid=math.sqrt(lo*hi)
+            if spatial.residue(product,mid)>20: lo=mid
+            else: hi=mid
+        p80=1000*math.sqrt(lo*hi)
     op_wi=operating_bond_index(cfg['mills'][0]['power_kw'],effective,f80,p80)
     # Конечные штрафные показатели сохраняют совместимость старых таблиц и поиска.
     # При отсутствии выпуска quality_available=False, это НЕ измерения цемента.
-    return dict(samples=sample_pts,product_fractions=final,f80_um=f80,p80_um=p80,
+    return dict(samples=sample_pts,product_fractions=final,fine_product_fractions=product if available else None,f80_um=f80,p80_um=p80,
                 operating_wi_kwh_t=op_wi,r008=spatial.residue(product,.08) if available else 100.,
                 r0045=spatial.residue(product,.045) if available else 100.,
                 blaine_proxy=spatial.blaine(product,cfg) if available else 0.,

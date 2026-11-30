@@ -1,0 +1,163 @@
+"""Просмотр пространственной модели и заводских диаграмм."""
+from __future__ import annotations
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,
+    QDoubleSpinBox,QFormLayout,QPushButton,QFileDialog,QMessageBox,QTableWidget,
+    QTableWidgetItem,QDialogButtonBox,QAbstractItemView,QTabWidget)
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from model import state_at_hour, quality_at
+from spatial_model import residue
+
+
+def _dialog(window,title):
+    d=QDialog(window); d.setWindowTitle(title); d.resize(900,650)
+    return d,QVBoxLayout(d)
+
+
+def _payload(window):
+    p=getattr(window,'_active_payload',None)
+    if p is None or not p[1].get('state_history'):
+        raise ValueError('Сначала дождитесь расчёта текущих параметров')
+    return p[1]
+
+
+def _table(t,headers,rows):
+    t.clear(); t.setColumnCount(len(headers)); t.setHorizontalHeaderLabels(headers)
+    t.setRowCount(len(rows))
+    for i,row in enumerate(rows):
+        for j,v in enumerate(row):
+            t.setItem(i,j,QTableWidgetItem('—' if v is None else f'{v:.3f}' if isinstance(v,float) else str(v)))
+    t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    t.resizeColumnsToContents()
+
+
+def _hour(layout,run):
+    box=QDoubleSpinBox(); box.setDecimals(3); box.setRange(0,run['rows'][-1]['hours'])
+    box.setSuffix(' ч'); box.setValue(box.maximum()); box.setKeyboardTracking(False)
+    row=QHBoxLayout(); row.addWidget(QLabel('Наработка (последний расчёт)')); row.addWidget(box)
+    layout.addLayout(row)
+    return box
+
+
+def show_spatial(window):
+    try: run=_payload(window)
+    except ValueError as exc:
+        QMessageBox.warning(window,'Пространственная модель',str(exc)); return
+    d,l=_dialog(window,'Распределение по длине мельницы')
+    hour=_hour(l,run)
+    label=QLabel(); label.setWordWrap(True); l.addWidget(label)
+    fig=Figure(layout='constrained'); canvas=FigureCanvasQTAgg(fig); l.addWidget(canvas)
+    table=QTableWidget(); l.addWidget(table)
+    def draw():
+        try:
+            cfg,cohorts=state_at_hour(run,hour.value())
+            q=quality_at(cfg,cohorts,samples=2)
+            points=q['spatial_profile']
+            fig.clear(); ax=fig.add_subplot(211); bx=fig.add_subplot(212)
+            for ch in sorted({p['chamber'] for p in points}):
+                pp=[p for p in points if p['chamber']==ch]
+                x=[p['position_m'] for p in pp]
+                for s in (.63,.08,.045):
+                    ax.plot(x,[residue(p['fractions'],s) if p['fractions'] is not None else float('nan') for p in pp],
+                            label=f'К{ch} R{s:g}')
+                for p in pp:
+                    for m in p.get('media',[]):
+                        if m['mass_t']>0:
+                            bx.scatter(p['position_m'],m['diameter_mm'],s=min(150,8*m['mass_t']),color='tab:blue',alpha=.5)
+            ax.set(ylabel='Полный остаток, %',ylim=(0,100)); ax.legend(ncol=3,fontsize=8)
+            bx.set(xlabel='Расстояние от входа, м',ylabel='Текущий диаметр тел, мм')
+            bx.set_title('Размер маркера пропорционален массе тел в зоне (до ограничения масштаба)')
+            canvas.draw_idle()
+            label.setText(f"Выпуск {q['product_tph']:.2f} т/ч; засорение {100*q['clog_fraction']:.1f}%; запас {q['material_hold_t']:.2f} т")
+            _table(table,['Камера','Метраж, м','J, %','Материал, т','Шары, т'],
+                   [[p['chamber'],p['position_m'],100*p['fill_j'],p.get('hold_t'),sum(m['mass_t'] for m in p['media'])]
+                    for p in points if 'media' in p])
+        except Exception as exc: label.setText(str(exc))
+    hour.valueChanged.connect(draw); draw(); d.exec()
+
+
+def show_diagrams(window):
+    from diagram_data import load_diagrams,compare_diagram,spatial_rates
+    path,_=QFileDialog.getOpenFileName(window,'Заводские диаграммы','','Диаграммы (*.xlsx *.zip)')
+    if not path:return
+    try:
+        data=load_diagrams(path)
+        run=_payload(window)
+    except Exception as exc:
+        QMessageBox.warning(window,'Импорт диаграмм',str(exc)); return
+    d,l=_dialog(window,'Заводские пробы: факт и модель')
+    combo=QComboBox()
+    for item in data:combo.addItem(item['name']+' — '+item['sheet'])
+    l.addWidget(combo); hour=_hour(l,run)
+    sieve=QComboBox(); l.addWidget(sieve)
+    info=QLabel(); info.setWordWrap(True); info.setTextFormat(Qt.TextFormat.PlainText); l.addWidget(info)
+    fig=Figure(layout='constrained'); canvas=FigureCanvasQTAgg(fig); l.addWidget(canvas)
+    table=QTableWidget(); l.addWidget(table)
+    def draw():
+        item=data[combo.currentIndex()]
+        try:
+            cfg,cohorts=state_at_hour(run,hour.value())
+            q=quality_at(cfg,cohorts,samples=2)
+            comp=compare_diagram(item,q['spatial_profile'])
+            s=sieve.currentData()
+            lookup={(r['number'],r['position_m'],r['chamber'],r['sieve']):r for r in comp['rows']}
+            rows=[]; fig.clear(); ax=fig.add_subplot()
+            for ch in sorted({p['chamber'] for p in item['rows']}):
+                xx=[]; yy=[]; zz=[]
+                for p in sorted(item['rows'],key=lambda r:r['position_m']):
+                    if p['chamber']!=ch:continue
+                    a=p['residues'].get(s)
+                    r=lookup.get((p['number'],p['position_m'],ch,s))
+                    b=r['predicted'] if r else None
+                    rows.append([p['number'],ch,p['position_m'],a,b,None if b is None or a is None else b-a])
+                    xx.append(p['position_m']); yy.append(a if a is not None else float('nan')); zz.append(b if b is not None else float('nan'))
+                ax.plot(xx,yy,'o-',label=f'К{ch} факт');ax.plot(xx,zz,'--',label=f'К{ch} модель')
+            ax.set(xlabel='Расстояние от входа, м',ylabel='Полный остаток, %',ylim=(0,100));ax.legend()
+            canvas.draw_idle()
+            _table(table,['Проба','Камера','Метраж','Факт, %','Модель, %','Ошибка, п.п.'],rows)
+            rmse=comp['rmse'].get(s)
+            rates=spatial_rates(item)
+            notes=['; '.join(item['metadata']),f"Проб: {len(item['rows'])}; вне геометрии / нет материала: {len(comp['missing'])}",
+                   'RMSE: '+(f'{rmse:.3f} п.п.' if rmse is not None else 'нет сопоставимых проб'),
+                   'Локальные оценки (не коэффициенты PBM): '+ '; '.join(f"К{r['chamber']} k₁={r['k1']:.3f}, k₂={r['k2']:.3f} 1/м (R{r['fine_sieve']:g})" for r in rates)]
+            info.setText('\n'.join(notes+item['warnings'][:5]))
+        except Exception as exc:info.setText(str(exc))
+    def select():
+        item=data[combo.currentIndex()]
+        sieve.blockSignals(True); sieve.clear()
+        for s in sorted({s for p in item['rows'] for s in p['residues']},reverse=True):sieve.addItem(f'R{s:g}, %',s)
+        sieve.blockSignals(False); draw()
+    combo.currentIndexChanged.connect(select); sieve.currentIndexChanged.connect(draw);hour.valueChanged.connect(draw)
+    select();d.exec()
+
+
+def show_parameters(window):
+    specs=[
+        ('selection_rate_h','Интенсивность разрушения, 1/ч',30.,0.,500.),
+        ('fines_attrition_rate_h','Истирание мелочи, 1/ч',1.2,0.,100.),
+        ('segregation_strength','Сила сегрегации',.65,0.,1.),
+        ('segregation_width','Ширина распределения',.22,.03,1.),
+        ('segregation_tau_h','Время перераспределения, ч',12.,.01,10000.),
+        ('screen_capacity_tph','Пропускная способность чистого сита, т/ч',100.,.001,1000000.),
+        ('screen_clog_ratio','Коэффициент засорения',1.,0.,100.),
+        ('blaine_calibration','Коэффициент Блейна',1.,.01,10.)]
+    d,l=_dialog(window,'Коэффициенты пространственной модели')
+    l.addWidget(QLabel('Предварительные параметры. Требуют заводской калибровки.'))
+    f=QFormLayout(); l.addLayout(f); fields={}
+    try: cfg=window.collect_config()
+    except Exception as exc:
+        QMessageBox.warning(window,'Коэффициенты',str(exc));return
+    for key,name,default,lo,hi in specs:
+        box=QDoubleSpinBox();box.setDecimals(4);box.setRange(lo,hi);box.setValue(float(cfg.get(key,default)))
+        f.addRow(name,box);fields[key]=box
+    buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+    buttons.accepted.connect(d.accept);buttons.rejected.connect(d.reject);l.addWidget(buttons)
+    if d.exec():
+        cfg.update({k:v.value() for k,v in fields.items()});window.load_config(cfg,calculate=True)
+
+
+def install_menu(window):
+    window.model_menu.addAction('Распределение по длине и наработке…',lambda:show_spatial(window))
+    window.model_menu.addAction('Импорт и сравнение заводских диаграмм…',lambda:show_diagrams(window))
+    window.model_menu.addAction('Коэффициенты пространственной модели…',lambda:show_parameters(window))
