@@ -87,12 +87,22 @@ def _inverse(s,v,dt):
 
 def _screen(source,s,v,dt,capacity):
     # Неявное решение с ограничением пропускной способности по сумме фракций.
+    src=source.tolist()
+    base=(1/dt+s).tolist()
+    velocity=v.tolist()
+    daughter=(s[:-1]*np.diag(sp.B,k=-1)).tolist()+[0.]
+    decay=sp.FRAGMENT_RATIO
     def solve(factor):
-        vv=v*factor
-        m=np.zeros(sp.N)
-        for i in range(sp.N):
-            m[i]=(source[i]+np.dot(sp.B[i,:i]*s[:i],m[:i]))/(1/dt+s[i]+vv[i])
-        return m,vv*m
+        vv=[x*factor for x in velocity]
+        mass=[]
+        transfer=0.
+        for rhs,den,flow,weight in zip(src,base,vv,daughter):
+            value=(rhs+transfer)/(den+flow)
+            mass.append(value)
+            # Геометрическая матрица B: вклад старших классов переносится рекуррентно.
+            transfer=decay*transfer+weight*value
+        m=np.asarray(mass)
+        return m,np.asarray(vv)*m
     m,out=solve(1.)
     if out.sum()<=capacity: return m,out
     lo=0.; hi=1.

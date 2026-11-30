@@ -7,9 +7,10 @@ import numpy as np
 EDGES = np.array([80,40,20,10,5,2.5,1.25,.63,.2,.08,.045,.032,.02,.01,.005,.001])
 MID = np.sqrt(EDGES[:-1]*EDGES[1:])
 N = len(MID)
+FRAGMENT_RATIO = .55
 B = np.zeros((N,N))
 for j in range(N-1):
-    w = .55 ** np.arange(N-j-1, dtype=float)
+    w = FRAGMENT_RATIO ** np.arange(N-j-1, dtype=float)
     B[j+1:,j] = w/w.sum()
 
 
