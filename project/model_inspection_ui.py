@@ -154,8 +154,8 @@ def show_diagrams(window):
 
 def show_parameters(window):
     specs=[
-        ('selection_rate_h','Интенсивность разрушения, 1/ч',30.,0.,500.),
-        ('fines_attrition_rate_h','Истирание мелочи, 1/ч',1.2,0.,100.),
+        ('selection_rate_h','Интенсивность разрушения, 1/ч',30.,0.,6000.),
+        ('fines_attrition_rate_h','Истирание мелочи, 1/ч',1.2,0.,6000.),
         ('segregation_strength','Сила сегрегации',.65,0.,1.),
         ('segregation_width','Ширина распределения',.22,.03,1.),
         ('segregation_tau_h','Время перераспределения, ч',12.,.01,10000.),
@@ -182,6 +182,7 @@ def install_menu(window):
     window.model_menu.addAction('Импорт и сравнение заводских диаграмм…',lambda:show_diagrams(window))
     window.model_menu.addAction('Коэффициенты пространственной модели…',lambda:show_parameters(window))
     window.model_menu.addAction('Прогноз догрузки на выбранном часу…',lambda:show_forecast(window))
+    window.model_menu.addAction('Обратная оценка состава загрузки…',lambda:show_inverse(window))
 
 
 def show_forecast(window):
@@ -218,5 +219,60 @@ def show_forecast(window):
                 [[r['chamber'],r['type'],r['material'],r['diameter_mm'],r['initial_t']] for r in result['rows']])
         except Exception as exc:note.setText(str(exc))
     button.clicked.connect(start);timer.timeout.connect(poll)
+    try:d.exec()
+    finally:timer.stop();pool.shutdown(wait=False,cancel_futures=True)
+
+
+def show_inverse(window):
+    from concurrent.futures import ThreadPoolExecutor
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QLineEdit
+    from inverse_charge import estimate_charge
+    try:cfg=window.collect_config()
+    except Exception as exc:
+        QMessageBox.warning(window,'Обратная задача',str(exc));return
+    d,l=_dialog(window,'Оценка состава по фактическим остаткам')
+    note=QLabel('Введите измеренные полные остатки на выходе мельницы (не после сепаратора). '
+                'Допустимые размеры и суммарная масса по камерам берутся из текущей загрузки. '
+                'Пропуски оставьте пустыми. Результат неоднозначен и не применяется автоматически.')
+    note.setWordWrap(True);l.addWidget(note)
+    f=QFormLayout();l.addLayout(f);fields={}
+    for s in (.63,.2,.08,.045,.032,.02,.01):
+        box=QLineEdit();f.addRow(f'R{s:g}, %',box);fields[s]=box
+    button=QPushButton('Оценить составы');l.addWidget(button)
+    variants=QComboBox();l.addWidget(variants)
+    table=QTableWidget();l.addWidget(table)
+    pool=ThreadPoolExecutor(max_workers=1);timer=QTimer(d);timer.setInterval(100)
+    future=None;result=None
+    def start():
+        nonlocal future,result
+        try:measured={s:float(b.text().strip().replace(',','.')) for s,b in fields.items() if b.text().strip()}
+        except ValueError:
+            note.setText('Введите числовые остатки, в процентах.');return
+        result=None;variants.clear();table.setRowCount(0)
+        button.setEnabled(False)
+        for b in fields.values():b.setEnabled(False)
+        note.setText('Подбор вариантов загрузки…')
+        future=pool.submit(estimate_charge,cfg,measured);timer.start()
+    def show():
+        if result is None or variants.currentIndex()<0:return
+        r=result['variants'][variants.currentIndex()]
+        note.setText(f"RMSE: {r['rmse']:.3f} п.п.; выпуск: {r['product_tph']:.2f} т/ч. "
+                     f"Проверено составов: {result['evaluated']}. "
+                     +" | ".join(f"R{s:g}: факт {a:.2f}%, расчёт {r['predicted'][s]:.2f}%" for s,a in result['measured'].items())
+                     +" | Условная оценка, не восстановленный однозначно фактический состав.")
+        _table(table,['Камера','Тип','Материал','Диаметр, мм','Оценка массы, т'],
+               [[x['chamber'],x['type'],x['material'],x['diameter_mm'],x['initial_t']] for x in r['rows']])
+    def poll():
+        nonlocal result
+        if future is None or not future.done():return
+        timer.stop();button.setEnabled(True)
+        for b in fields.values():b.setEnabled(True)
+        try:
+            result=future.result()
+            for i,r in enumerate(result['variants'],1):variants.addItem(f"Вариант {i}: RMSE {r['rmse']:.3f} п.п.")
+            show()
+        except Exception as exc:note.setText(str(exc))
+    button.clicked.connect(start);timer.timeout.connect(poll);variants.currentIndexChanged.connect(show)
     try:d.exec()
     finally:timer.stop();pool.shutdown(wait=False,cancel_futures=True)
