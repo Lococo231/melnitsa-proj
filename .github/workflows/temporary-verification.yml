@@ -73,6 +73,66 @@ jobs:
           if __name__=='__main__':main()
           PY
           PYTHONPATH=project python /tmp/mill_benchmark.py
+      - name: Длительный сценарий и калибровка
+        run: |
+          PYTHONPATH=project python - <<'PY'
+          from copy import deepcopy
+          from io import BytesIO
+          from time import perf_counter
+          from openpyxl import Workbook
+          import numpy as np
+          from model import default_config, initial_cohorts, quality_at
+          from operation_timeline import simulate_operation_timeline, continuation_config
+          from diagram_data import parse_xlsx, diagram_identity, diagram_geometry_issues, diagram_notes, fit_kinetics
+          cfg=default_config()
+          cfg.update(simulation_days=20,simulation_hours_per_day=8,step_h=4,cement_profile='ЦЕМ I 42,5Н')
+          cfg['manual_reloads']=[{**cfg['media'][0],'hour':25.,'tons':.1}]
+          t=perf_counter(); first=simulate_operation_timeline(cfg,optimize=False,parallel=False)
+          nxt=deepcopy(cfg)
+          nxt.update(simulation_days=10,cement_profile='ЦЕМ I 52,5Н',fresh_feed_tph=60.)
+          nxt['manual_reloads'].append({**cfg['media'][1],'hour':0.,'tons':.2})
+          second=simulate_operation_timeline(continuation_config(nxt,first,cfg),optimize=False,parallel=False)
+          a,b=first['final_state'],second['final_state']
+          assert second['baseline'][0]['profile']=='ЦЕМ I 52,5Н'
+          assert second['baseline'][0]['fresh_feed_tph']==60
+          assert len(b['cohorts'])==len(a['cohorts'])+1
+          assert second['baseline'][0]['production_t']==a['production_t']
+          assert b['production_t']>a['production_t']
+          assert b['wear_cumulative_t']>=a['wear_cumulative_t']
+          st=b['material_state']
+          np.testing.assert_allclose(np.sum(st['stocks_t']),st['initial_stock_t']+st['cumulative_feed_t']-st['cumulative_out_t'],rtol=1e-7,atol=1e-5)
+          print('LONG_SEGMENTS_OK',perf_counter()-t,b['production_t'],b['wear_cumulative_t'])
+          # Синтетическая диаграмма из ядра, а не публикация заводских данных.
+          cfg=default_config()
+          cfg['mills'][0]['name']='Мельница №4'
+          q=quality_at(cfg,initial_cohorts(cfg),samples=14)
+          def diagram(name,oversize=False):
+              w=Workbook(); ws=w.active
+              ws.append(['Ключ разреза','Полный остаток на сито № 10, %','Полный остаток на сито № 0,63, %','Полный остаток на сито № 0,08, %'])
+              for i,row in enumerate(q['samples'],1):
+                  ch=row['Камера']
+                  r10=2.15 if oversize and ch==2 else row['R10, %']
+                  key=f'{i}; {row["Расстояние по камерам, м"]}; к{ch}'
+                  ws.append([key,r10,row['R0.63, %'],row['R0.08, %']])
+              ws.append(['Мельница цементная №4 [НСЦЗ]'])
+              ws.append(['ЦЕМ I 42,5H'])
+              buf=BytesIO();w.save(buf)
+              return parse_xlsx(buf.getvalue(),name)[0]
+          d1,d2=diagram('synthetic1.xlsx'),diagram('synthetic2.xlsx',True)
+          assert diagram_identity(d1)==('4','ЦЕМ I 42,5H')
+          assert not diagram_geometry_issues(d1,cfg)
+          assert any('10 мм' in w for w in d2['warnings'])
+          wrong=deepcopy(cfg);wrong['mills'][0]['name']='Мельница №3'
+          assert diagram_notes(d1,wrong)
+          try:fit_kinetics(wrong,initial_cohorts(wrong),d1)
+          except ValueError as exc:assert '№4' in str(exc)
+          else:raise AssertionError('Mill mismatch not rejected')
+          start={**cfg,'selection_rate_h':15.,'fines_attrition_rate_h':.6}
+          fitted=fit_kinetics(start,initial_cohorts(start),d1,validation_diagrams=[d1,d2])
+          assert fitted['rmse']<=fitted['rmse_before']
+          assert len(fitted['validation'])==1 and 'rmse_after' in fitted['validation'][0]
+          print('CALIBRATION_OK',fitted['rmse_before'],fitted['rmse'],fitted['validation'])
+          PY
       - name: Интерфейс PySide6
         run: |
           cat > /tmp/mill_gui_check.py <<'PY'
@@ -126,3 +186,26 @@ jobs:
           if __name__=='__main__':main()
           PY
           PYTHONPATH=project python /tmp/mill_gui_check.py
+
+  cleanup-old-branch:
+    runs-on: ubuntu-latest
+    needs: verify
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Удаление старой ветки без уникальных коммитов
+        run: |
+          set -eu
+          ref=refs/heads/codex/review-team-fixes
+          expected=e5840a679ab6974d64a5a662abc910e27c165f2d
+          actual="$(git ls-remote origin "$ref" | cut -f1)"
+          if [ -z "$actual" ]; then echo "BRANCH_ALREADY_ABSENT"; exit 0; fi
+          test "$actual" = "$expected"
+          git fetch origin main
+          git merge-base --is-ancestor "$expected" origin/main
+          git push --force-with-lease="$ref:$expected" origin ":$ref"
+          test -z "$(git ls-remote origin "$ref")"
+          echo "OLD_BRANCH_DELETED"
