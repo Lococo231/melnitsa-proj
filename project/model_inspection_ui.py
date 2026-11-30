@@ -83,7 +83,7 @@ def show_spatial(window):
 
 
 def show_diagrams(window):
-    from diagram_data import load_diagrams,compare_diagram,spatial_rates
+    from diagram_data import load_diagrams,compare_diagram,spatial_rates,diagram_notes
     path,_=QFileDialog.getOpenFileName(window,'Заводские диаграммы','','Диаграммы (*.xlsx *.zip)')
     if not path:return
     try:
@@ -126,7 +126,7 @@ def show_diagrams(window):
             notes=['; '.join(item['metadata']),f"Проб: {len(item['rows'])}; вне геометрии / нет материала: {len(comp['missing'])}",
                    'RMSE: '+(f'{rmse:.3f} п.п.' if rmse is not None else 'нет сопоставимых проб'),
                    'Локальные оценки (не коэффициенты PBM): '+ '; '.join(f"К{r['chamber']} k₁={r['k1']:.3f}, k₂={r['k2']:.3f} 1/м (R{r['fine_sieve']:g})" for r in rates)]
-            info.setText('\n'.join(notes+item['warnings'][:5]))
+            info.setText('\n'.join(notes+diagram_notes(item,cfg)+item['warnings'][:5]))
         except Exception as exc:info.setText(str(exc))
     def select():
         item=data[combo.currentIndex()]
@@ -143,7 +143,7 @@ def show_diagrams(window):
     future=None
     def calculate(h,index):
         cfg,cohorts=state_at_hour(run,h)
-        return fit_kinetics(cfg,cohorts,data[index],cancelled=cancel.is_set)
+        return fit_kinetics(cfg,cohorts,data[index],validation_diagrams=data,cancelled=cancel.is_set)
     def fit():
         nonlocal future
         for widget in (fit_button,combo,hour,sieve):widget.setEnabled(False)
@@ -159,7 +159,17 @@ def show_diagrams(window):
             msg=(f"Интенсивность: {result['selection_rate_h']:.4g} 1/ч; истирание: {result['fines_attrition_rate_h']:.4g} 1/ч.\n"
                  f"RMSE по ситам: {result['rmse_before']:.3f} → {result['rmse']:.3f} п.п.\n"
                  "Оценка условна: приняты текущая загрузка, питание, режим и установившееся состояние. "
-                 "Это не подтверждение действительных заводских коэффициентов.\nПрименить только два коэффициента к текущим настройкам?")
+                 "Это не подтверждение действительных заводских коэффициентов.\n")
+            if result['validation']:
+                msg+="Другие диаграммы той же мельницы и марки при тех же принятых условиях:\n"
+                for row in result['validation']:
+                    if 'reason' in row:
+                        msg+=f"{row['name']}: {row['reason']}\n"
+                    else:
+                        msg+=f"{row['name']}: RMSE {row['rmse_before']:.3f} → {row['rmse_after']:.3f} п.п.\n"
+            else:
+                msg+="Независимая диаграмма с подтверждённой той же мельницей и маркой отсутствует.\n"
+            msg+="Применить только два коэффициента к текущим настройкам?"
             if QMessageBox.question(d,'Условная калибровка',msg)==QMessageBox.StandardButton.Yes:
                 current=window.collect_config()
                 current.update({k:result[k] for k in ('selection_rate_h','fines_attrition_rate_h')})

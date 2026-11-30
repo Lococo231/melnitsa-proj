@@ -81,6 +81,13 @@ def parse_xlsx(data, name='Диаграмма.xlsx'):
                     warnings.append(f'Проба {number}: нарушен порядок полных остатков')
                 rows.append(dict(number=number,position_m=position,chamber=chamber,residues=residues))
             if rows:
+                oversize=[(p['number'],max(v for s,v in p['residues'].items() if s>=10.))
+                          for p in rows if p['chamber']==2 and
+                          any(s>=10. and v>0 for s,v in p['residues'].items())]
+                if oversize:
+                    warnings.append(f'Камера 2: {len(oversize)} проб с частицами ≥10 мм; '
+                                    f'максимальный полный остаток {max(v for _,v in oversize):g}%. '
+                                    'Это несовместимо с идеальным ситом 10 мм модели; исходные значения сохранены.')
                 result.append(dict(name=name, sheet=sheet.title, rows=rows, metadata=metadata, warnings=warnings))
     finally:
         book.close()
@@ -99,6 +106,47 @@ def load_diagrams(path):
         names=[f for f in z.infolist() if not f.is_dir() and f.filename.lower().endswith('.xlsx')]
         if not 1<=len(names)<=25: raise ValueError('В ZIP должно быть от 1 до 25 файлов XLSX')
         return [d for f in names for d in parse_xlsx(z.read(f),Path(f.filename).name)]
+
+
+def diagram_identity(diagram):
+    """Идентификаторы для условного сравнения: без них нельзя объединять серии."""
+    metadata=' '.join(diagram.get('metadata',[]))
+    mill=re.search(r'мельниц\w*[^№]*№\s*(\d+)',metadata,re.I)
+    cement=re.search(r'ЦЕМ\s+.+',metadata,re.I)
+    return (mill[1] if mill else None,
+            re.sub(r'\s+',' ',cement[0].strip()).upper() if cement else None)
+
+
+def diagram_geometry_issues(diagram,cfg):
+    mill=cfg['mills'][0]
+    bounds={}
+    offset=0.
+    for ch,z in enumerate(mill['chambers'],1):
+        bounds[ch]=(offset,offset+float(z['length_m']))
+        offset=bounds[ch][1]+float(mill['diaphragm_m'])
+    issues=[]
+    for p in diagram['rows']:
+        lo,hi=bounds.get(p['chamber'],(math.inf,-math.inf))
+        if p['position_m']<lo-1e-8 or p['position_m']>hi+1e-8:
+            issues.append(p['number'])
+    return issues
+
+
+def diagram_notes(diagram,cfg):
+    number,cement=diagram_identity(diagram)
+    name=cfg['mills'][0].get('name','')
+    current=re.search(r'№\s*(\d+)',name)
+    notes=[]
+    if number is None:
+        notes.append('В файле не указана мельница: принадлежность проб не подтверждена.')
+    elif current and current[1]!=number:
+        notes.append(f'В файле мельница №{number}, а в текущих настройках №{current[1]}. Проверьте конфигурацию.')
+    if cement is None:
+        notes.append('Марка цемента в файле не указана.')
+    bad=diagram_geometry_issues(diagram,cfg)
+    if bad:
+        notes.append('Пробы вне заданных камер: '+', '.join(map(str,bad)))
+    return notes
 
 
 def compare_diagram(diagram, profile):
@@ -155,10 +203,17 @@ def spatial_rates(diagram):
     return result
 
 
-def fit_kinetics(cfg,cohorts,diagram,*,cancelled=None):
+def fit_kinetics(cfg,cohorts,diagram,*,validation_diagrams=(),cancelled=None):
     """Условная калибровка двух скоростей при заданных питании, геометрии и телах."""
     from model import quality_at
     cfg={k:v for k,v in cfg.items() if k!='_material_state'}
+    bad=diagram_geometry_issues(diagram,cfg)
+    if bad:
+        raise ValueError('Пробы вне геометрии заданных камер: '+', '.join(map(str,bad)))
+    number,_=diagram_identity(diagram)
+    current=re.search(r'№\s*(\d+)',cfg['mills'][0].get('name',''))
+    if number and current and current[1]!=number:
+        raise ValueError(f'Диаграмма мельницы №{number}, задана мельница №{current[1]}. Выберите правильную конфигурацию.')
     measured=sum(len(p['residues']) for p in diagram['rows'])
     if measured<6:raise ValueError('Недостаточно измерений для оценки двух параметров')
     def evaluate(a,b):
@@ -171,6 +226,7 @@ def fit_kinetics(cfg,cohorts,diagram,*,cancelled=None):
         # Каждое измеренное сито имеет одинаковый суммарный вес.
         return sum(v*v for v in comp['rmse'].values())/len(comp['rmse']),comp
     a=float(cfg.get('selection_rate_h',30.));b=float(cfg.get('fines_attrition_rate_h',1.2))
+    start_a,start_b=a,b
     initial,_=evaluate(a,b)
     best=(initial,a,b)
     tested=1
@@ -186,5 +242,25 @@ def fit_kinetics(cfg,cohorts,diagram,*,cancelled=None):
     if not math.isfinite(score):
         raise ValueError('Нет полного сопоставления проб с геометрией и состоянием материала. Проверьте метражи и питание.')
     _,comp=evaluate(a,b)
+    validation=[]
+    identity=diagram_identity(diagram)
+    if all(identity):
+        others=[item for item in validation_diagrams if item is not diagram
+                and diagram_identity(item)==identity]
+        if others:
+            # Те же предполагаемые условия: это проверка переносимости, не фактический режим другой даты.
+            before=quality_at({**cfg,'selection_rate_h':start_a,'fines_attrition_rate_h':start_b},cohorts,samples=1)
+            after=quality_at({**cfg,'selection_rate_h':a,'fines_attrition_rate_h':b},cohorts,samples=1)
+            for item in others:
+                if cancelled is not None and cancelled():raise InterruptedError('Калибровка отменена')
+                entry=dict(name=item['name'],sheet=item['sheet'])
+                pre=compare_diagram(item,before['spatial_profile'])
+                post=compare_diagram(item,after['spatial_profile'])
+                if pre['missing'] or post['missing'] or not pre['rmse'] or pre['counts']!=post['counts']:
+                    entry['reason']='нет полного сопоставления по геометрии или материалу'
+                else:
+                    entry['rmse_before']=math.sqrt(sum(v*v for v in pre['rmse'].values())/len(pre['rmse']))
+                    entry['rmse_after']=math.sqrt(sum(v*v for v in post['rmse'].values())/len(post['rmse']))
+                validation.append(entry)
     return dict(selection_rate_h=a,fines_attrition_rate_h=b,rmse_before=math.sqrt(initial),
-                rmse=math.sqrt(score),per_sieve=comp['rmse'],evaluated=tested)
+                rmse=math.sqrt(score),per_sieve=comp['rmse'],evaluated=tested,validation=validation)
