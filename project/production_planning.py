@@ -123,7 +123,7 @@ def _distance(report: list[dict]) -> float:
     return total
 
 
-def plan_reload(cfg:dict,run:dict,max_fill:float=.40,*,hour=None,forecast_h=24.) -> dict:
+def plan_reload(cfg:dict,run:dict,max_fill:float=.40,*,hour=None,forecast_h=24.,cancelled=None) -> dict:
     """Подбор догрузки из текущего состояния при неизменном режиме, с проверкой будущего."""
     from model import state_at_hour,advance_wear,ensure_material_state
     from shift_simulation import _candidates,_change_media
@@ -145,6 +145,8 @@ def plan_reload(cfg:dict,run:dict,max_fill:float=.40,*,hour=None,forecast_h=24.)
         if any(z['fill_j']>max_fill for z in fills):return None
         checks=[]; quality=None; worst=0.; valid=True
         for i,t in enumerate(times):
+            if cancelled is not None and cancelled():
+                raise InterruptedError('Подбор догрузки отменён')
             if i:advance_wear(conf,bodies,ref,hour+times[i-1],hour+t)
             if t+1e-9<recovery:continue
             quality=quality_at(conf,bodies,samples=1)

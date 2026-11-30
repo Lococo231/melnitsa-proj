@@ -1,6 +1,8 @@
 """Просмотр пространственной модели и заводских диаграмм."""
 from __future__ import annotations
-from PySide6.QtCore import Qt
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,
     QDoubleSpinBox,QFormLayout,QPushButton,QFileDialog,QMessageBox,QTableWidget,
     QTableWidgetItem,QDialogButtonBox,QAbstractItemView,QTabWidget)
@@ -17,6 +19,9 @@ def _dialog(window,title):
 
 def _payload(window):
     p=getattr(window,'_active_payload',None)
+    controller=getattr(window,'_live_controller',None)
+    if controller is not None and getattr(window,'_preview_payload_version',-1)!=controller.version:
+        raise ValueError('Параметры изменились. Дождитесь актуального расчёта.')
     if p is None or not p[1].get('state_history'):
         raise ValueError('Сначала дождитесь расчёта текущих параметров')
     return p[1]
@@ -131,14 +136,26 @@ def show_diagrams(window):
     combo.currentIndexChanged.connect(select); sieve.currentIndexChanged.connect(draw);hour.valueChanged.connect(draw)
     fit_button=QPushButton('Условная калибровка скоростей по выбранной диаграмме')
     l.addWidget(fit_button)
+    from diagram_data import fit_kinetics
+    pool=ThreadPoolExecutor(max_workers=1)
+    cancel=Event()
+    timer=QTimer(d);timer.setInterval(100)
+    future=None
+    def calculate(h,index):
+        cfg,cohorts=state_at_hour(run,h)
+        return fit_kinetics(cfg,cohorts,data[index],cancelled=cancel.is_set)
     def fit():
-        from diagram_data import fit_kinetics
-        from PySide6.QtWidgets import QApplication
+        nonlocal future
+        for widget in (fit_button,combo,hour,sieve):widget.setEnabled(False)
+        info.setText('Калибровка скоростей в фоновом потоке…')
+        future=pool.submit(calculate,hour.value(),combo.currentIndex())
+        timer.start()
+    def poll():
+        if future is None or not future.done():return
+        timer.stop()
+        for widget in (fit_button,combo,hour,sieve):widget.setEnabled(True)
         try:
-            cfg,cohorts=state_at_hour(run,hour.value())
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            try: result=fit_kinetics(cfg,cohorts,data[combo.currentIndex()])
-            finally: QApplication.restoreOverrideCursor()
+            result=future.result()
             msg=(f"Интенсивность: {result['selection_rate_h']:.4g} 1/ч; истирание: {result['fines_attrition_rate_h']:.4g} 1/ч.\n"
                  f"RMSE по ситам: {result['rmse_before']:.3f} → {result['rmse']:.3f} п.п.\n"
                  "Оценка условна: приняты текущая загрузка, питание, режим и установившееся состояние. "
@@ -147,9 +164,12 @@ def show_diagrams(window):
                 current=window.collect_config()
                 current.update({k:result[k] for k in ('selection_rate_h','fines_attrition_rate_h')})
                 window.load_config(current,calculate=True);d.accept()
-        except Exception as exc:QMessageBox.warning(d,'Калибровка',str(exc))
-    fit_button.clicked.connect(fit)
-    select();d.exec()
+            else:draw()
+        except Exception as exc:QMessageBox.warning(d,'Калибровка',str(exc));draw()
+    fit_button.clicked.connect(fit);timer.timeout.connect(poll)
+    try:select();d.exec()
+    finally:timer.stop();cancel.set();pool.shutdown(wait=False,cancel_futures=True)
+
 
 
 def show_parameters(window):
@@ -186,8 +206,6 @@ def install_menu(window):
 
 
 def show_forecast(window):
-    from concurrent.futures import ThreadPoolExecutor
-    from PySide6.QtCore import QTimer
     from production_planning import plan_reload
     try:run=_payload(window)
     except ValueError as exc:
@@ -201,13 +219,13 @@ def show_forecast(window):
     note.setWordWrap(True);l.addWidget(note)
     button=QPushButton('Подобрать');l.addWidget(button)
     table=QTableWidget();l.addWidget(table)
-    pool=ThreadPoolExecutor(max_workers=1);timer=QTimer(d);timer.setInterval(100)
+    pool=ThreadPoolExecutor(max_workers=1);cancel=Event();timer=QTimer(d);timer.setInterval(100)
     future=None
     def start():
         nonlocal future
         button.setEnabled(False);hour.setEnabled(False);horizon.setEnabled(False)
         table.setRowCount(0);note.setText('Расчёт вариантов…')
-        future=pool.submit(plan_reload,run['config'],run,hour=hour.value(),forecast_h=horizon.value())
+        future=pool.submit(plan_reload,run['config'],run,hour=hour.value(),forecast_h=horizon.value(),cancelled=cancel.is_set)
         timer.start()
     def poll():
         if future is None or not future.done():return
@@ -220,12 +238,10 @@ def show_forecast(window):
         except Exception as exc:note.setText(str(exc))
     button.clicked.connect(start);timer.timeout.connect(poll)
     try:d.exec()
-    finally:timer.stop();pool.shutdown(wait=False,cancel_futures=True)
+    finally:timer.stop();cancel.set();pool.shutdown(wait=False,cancel_futures=True)
 
 
 def show_inverse(window):
-    from concurrent.futures import ThreadPoolExecutor
-    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QLineEdit
     from inverse_charge import estimate_charge
     try:cfg=window.collect_config()
@@ -242,7 +258,7 @@ def show_inverse(window):
     button=QPushButton('Оценить составы');l.addWidget(button)
     variants=QComboBox();l.addWidget(variants)
     table=QTableWidget();l.addWidget(table)
-    pool=ThreadPoolExecutor(max_workers=1);timer=QTimer(d);timer.setInterval(100)
+    pool=ThreadPoolExecutor(max_workers=1);cancel=Event();timer=QTimer(d);timer.setInterval(100)
     future=None;result=None
     def start():
         nonlocal future,result
@@ -253,7 +269,7 @@ def show_inverse(window):
         button.setEnabled(False)
         for b in fields.values():b.setEnabled(False)
         note.setText('Подбор вариантов загрузки…')
-        future=pool.submit(estimate_charge,cfg,measured);timer.start()
+        future=pool.submit(estimate_charge,cfg,measured,cancelled=cancel.is_set);timer.start()
     def show():
         if result is None or variants.currentIndex()<0:return
         r=result['variants'][variants.currentIndex()]
@@ -275,4 +291,4 @@ def show_inverse(window):
         except Exception as exc:note.setText(str(exc))
     button.clicked.connect(start);timer.timeout.connect(poll);variants.currentIndexChanged.connect(show)
     try:d.exec()
-    finally:timer.stop();pool.shutdown(wait=False,cancel_futures=True)
+    finally:timer.stop();cancel.set();pool.shutdown(wait=False,cancel_futures=True)

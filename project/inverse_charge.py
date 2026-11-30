@@ -6,7 +6,7 @@ from model import initial_cohorts,quality_at,chamber_info,cohort_mass
 from spatial_model import residue
 
 
-def estimate_charge(cfg,measured):
+def estimate_charge(cfg,measured,*,cancelled=None):
     measured={float(s):float(r) for s,r in measured.items()}
     if len(measured)<2 or any(not math.isfinite(s) or not .001<=s<=80 or
         not math.isfinite(r) or not 0<=r<=100 for s,r in measured.items()):
@@ -28,6 +28,8 @@ def estimate_charge(cfg,measured):
     totals=[float(mass[g].sum()) for g in groups]
     cache={}
     def evaluate(x):
+        if cancelled is not None and cancelled():
+            raise InterruptedError('Обратный подбор отменён')
         key=tuple(np.round(x,6))
         if key in cache:return cache[key]
         config={**cfg,'media':[{**r,'initial_t':float(m)} for r,m in zip(rows,x)]}

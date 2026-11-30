@@ -358,7 +358,9 @@ def install(MillWindow):
         if not actions:return
         yes=QMessageBox.question(window,'Добавить операции в журнал?',
                                  f'Добавить {len(actions)} операций в план на часе '
-                                 f'{actions[0]["hour"]:g}? Это только сценарий, не команда оборудованию.')
+                                 f'{actions[0]["hour"]:g}? Это только сценарий, не команда оборудованию. '
+                                 'При продолжении серии эти часы относятся к новому отрезку; '
+                                 'эффект плана для нового состояния нужно проверить заново.')
         if yes!=QMessageBox.StandardButton.Yes:
             return
         for action in actions:

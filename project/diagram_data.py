@@ -155,13 +155,15 @@ def spatial_rates(diagram):
     return result
 
 
-def fit_kinetics(cfg,cohorts,diagram):
+def fit_kinetics(cfg,cohorts,diagram,*,cancelled=None):
     """Условная калибровка двух скоростей при заданных питании, геометрии и телах."""
     from model import quality_at
     cfg={k:v for k,v in cfg.items() if k!='_material_state'}
     measured=sum(len(p['residues']) for p in diagram['rows'])
     if measured<6:raise ValueError('Недостаточно измерений для оценки двух параметров')
     def evaluate(a,b):
+        if cancelled is not None and cancelled():
+            raise InterruptedError('Калибровка отменена')
         q=quality_at({**cfg,'selection_rate_h':a,'fines_attrition_rate_h':b},cohorts,samples=1)
         comp=compare_diagram(diagram,q['spatial_profile'])
         if comp['missing'] or len(comp['rows'])!=measured or not q['quality_available']:

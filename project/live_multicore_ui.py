@@ -116,11 +116,11 @@ class PreviewController(QObject):
         self.latest={'preview':None,'overview':None}
         self.timer=QTimer(self)
         self.timer.setSingleShot(True)
-        self.timer.setInterval(340)
+        self.timer.setInterval(1000)
         self.timer.timeout.connect(lambda:self.submit('preview'))
         self.overview_timer=QTimer(self)
         self.overview_timer.setSingleShot(True)
-        self.overview_timer.setInterval(420)
+        self.overview_timer.setInterval(1000)
         self.overview_timer.timeout.connect(lambda:self.submit('overview'))
         self.last_cfg=None
 
@@ -130,12 +130,11 @@ class PreviewController(QObject):
         self.version+=1
         self.window._overview_cached=None
         self.window._overview_cached_version=-1
-        # Throttle at most one request per interval while dragging; unlike a
-        # trailing-edge debounce, a continuous drag still gets live previews.
-        if not self.timer.isActive():
-            self.timer.start()
-        if not self.overview_timer.isActive():
-            self.overview_timer.start()
+        # Пересчитываем только после секунды без новых изменений.
+        self.latest['preview']=None
+        self.latest['overview']=None
+        self.timer.start()
+        self.overview_timer.start()
 
     def submit(self,kind):
         w=self.window
@@ -191,6 +190,7 @@ class PreviewController(QObject):
                 w.quality_data=quality
                 w._set_lab(cfg)
                 w._draw_results(cfg,run,quality,reco)
+                w._preview_payload_version=version
                 if w.right.tabs.currentIndex()==0 and w._overview_cached is not None:
                     workspace_ui._overview_plot(w,w._overview_cached)
                 extra=(' (один процесс)' if not value['parallel'] else
@@ -376,7 +376,7 @@ def install(MillWindow):
             lambda *_:window._live_controller.overview_timer.start())
         # Old auto timer may have been set to 130ms. New calculate()
         # uses background processes, and the debounce prevents flooding.
-        window._timer.setInterval(340)
+        window._timer.setInterval(1000)
         if hasattr(window,'_sim_timer'):
             window._sim_timer.stop()
         window._live_controller.mark()
