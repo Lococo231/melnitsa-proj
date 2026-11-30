@@ -153,3 +153,36 @@ def spatial_rates(diagram):
                            points=len(valid),rmse_coarse=float(np.sqrt(np.mean((pa[i,j]-a)**2))),
                            rmse_fine=float(np.sqrt(np.mean((pr[i,j]-r)**2)))))
     return result
+
+
+def fit_kinetics(cfg,cohorts,diagram):
+    """Условная калибровка двух скоростей при заданных питании, геометрии и телах."""
+    from model import quality_at
+    cfg={k:v for k,v in cfg.items() if k!='_material_state'}
+    measured=sum(len(p['residues']) for p in diagram['rows'])
+    if measured<6:raise ValueError('Недостаточно измерений для оценки двух параметров')
+    def evaluate(a,b):
+        q=quality_at({**cfg,'selection_rate_h':a,'fines_attrition_rate_h':b},cohorts,samples=1)
+        comp=compare_diagram(diagram,q['spatial_profile'])
+        if comp['missing'] or len(comp['rows'])!=measured or not q['quality_available']:
+            return float('inf'),comp
+        # Каждое измеренное сито имеет одинаковый суммарный вес.
+        return sum(v*v for v in comp['rmse'].values())/len(comp['rmse']),comp
+    a=float(cfg.get('selection_rate_h',30.));b=float(cfg.get('fines_attrition_rate_h',1.2))
+    initial,_=evaluate(a,b)
+    best=(initial,a,b)
+    tested=1
+    for step in (4.,2.,1.4,1.15):
+        _,a,b=best
+        aa=sorted({max(.01,min(6000.,x)) for x in (a/step,a,a*step,30.)})
+        bb=sorted({max(0.,min(6000.,x)) for x in (b/step,b,b*step,1.2)})
+        for x in aa:
+            for y in bb:
+                score,_=evaluate(x,y);tested+=1
+                if score<best[0]:best=(score,x,y)
+    score,a,b=best
+    if not math.isfinite(score):
+        raise ValueError('Нет полного сопоставления проб с геометрией и состоянием материала. Проверьте метражи и питание.')
+    _,comp=evaluate(a,b)
+    return dict(selection_rate_h=a,fines_attrition_rate_h=b,rmse_before=math.sqrt(initial),
+                rmse=math.sqrt(score),per_sieve=comp['rmse'],evaluated=tested)

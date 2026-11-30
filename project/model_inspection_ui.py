@@ -129,6 +129,26 @@ def show_diagrams(window):
         for s in sorted({s for p in item['rows'] for s in p['residues']},reverse=True):sieve.addItem(f'R{s:g}, %',s)
         sieve.blockSignals(False); draw()
     combo.currentIndexChanged.connect(select); sieve.currentIndexChanged.connect(draw);hour.valueChanged.connect(draw)
+    fit_button=QPushButton('Условная калибровка скоростей по выбранной диаграмме')
+    l.addWidget(fit_button)
+    def fit():
+        from diagram_data import fit_kinetics
+        from PySide6.QtWidgets import QApplication
+        try:
+            cfg,cohorts=state_at_hour(run,hour.value())
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try: result=fit_kinetics(cfg,cohorts,data[combo.currentIndex()])
+            finally: QApplication.restoreOverrideCursor()
+            msg=(f"Интенсивность: {result['selection_rate_h']:.4g} 1/ч; истирание: {result['fines_attrition_rate_h']:.4g} 1/ч.\n"
+                 f"RMSE по ситам: {result['rmse_before']:.3f} → {result['rmse']:.3f} п.п.\n"
+                 "Оценка условна: приняты текущая загрузка, питание, режим и установившееся состояние. "
+                 "Это не подтверждение действительных заводских коэффициентов.\nПрименить только два коэффициента к текущим настройкам?")
+            if QMessageBox.question(d,'Условная калибровка',msg)==QMessageBox.StandardButton.Yes:
+                current=window.collect_config()
+                current.update({k:result[k] for k in ('selection_rate_h','fines_attrition_rate_h')})
+                window.load_config(current,calculate=True);d.accept()
+        except Exception as exc:QMessageBox.warning(d,'Калибровка',str(exc))
+    fit_button.clicked.connect(fit)
     select();d.exec()
 
 
