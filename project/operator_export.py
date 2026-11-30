@@ -78,6 +78,7 @@ def save_selected_export(payload: dict, path: str | Path) -> None:
             ('sim_status', 'Результат режима'),
             ('recommendations', 'Рекомендации'),
             ('sample_table', 'Таблица проб'),
+            ('granulometry', 'Грансостав по метражам'),
             ('start_table', 'Начальная загрузка'),
             ('journal_initial', 'Исходное состояние'),
         ):

@@ -66,7 +66,7 @@ def assessments(cfg: dict, quality: dict, q_tph: float | None = None) -> list[di
     target = float(cfg.get('target_product_tph', throughput_at(cfg, 0)))
     result.append(dict(key='throughput', label='Производительность, т/ч',
                        value=float(q_tph), minimum=target, maximum=None,
-                       ok=quality.get('quality_available',True) and q_tph >= target - 1e-10))
+                       ok=quality.get('quality_available',True) and q_tph >= target - .01))
     return result
 
 

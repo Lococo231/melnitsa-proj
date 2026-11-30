@@ -158,7 +158,7 @@ def _runtime_quality_config(cfg: dict, hour: float) -> dict:
 
 
 def _config_row(cfg: dict, cohorts: list[dict], hour: float, reference: float,
-                wear_cumulative_t: float) -> dict:
+                wear_cumulative_t: float, *, details=False) -> dict:
     q = quality_at(_runtime_quality_config(cfg, hour), cohorts, samples=2)
     speed = q['product_tph']
     checks = assessments(cfg, q, speed)
@@ -177,6 +177,7 @@ def _config_row(cfg: dict, cohorts: list[dict], hour: float, reference: float,
            'clog_fraction': q['clog_fraction'], 'quality_available': q['quality_available'],
            'material_hold_t':q['material_hold_t'],'retained_t':q['retained_t'],
            'actual_feed_tph':q['mill_feed_tph'],'screen_flow_tph':q['screen_flow_tph'],
+           'charge_capacity_tph':q['charge_capacity_tph'],
            'screen_capacity_tph':q['screen_capacity_tph'],'chamber_hold_t':q['chamber_hold_t']}
     for key, _ in METRICS:
         bounds = PROFILES[profile].get(key, {})
@@ -206,6 +207,11 @@ def _config_row(cfg: dict, cohorts: list[dict], hour: float, reference: float,
     row['chamber_diameters_mm'] = {
         f"К{info['chamber']}":info['mean_d_mm']
         for info in chamber_info(cfg,cohorts)}
+    if details:
+        row['spatial_fractions']=[{k:p[k] for k in ('chamber','position_m','fractions')}
+                                  for p in q['spatial_profile']]
+        row['charge_sizes']=[(c['chamber'],float(c['d']),cohort_mass(c)/1000)
+                             for c in cohorts if c['n']>0 and c['d']>0]
     return row
 
 
@@ -322,7 +328,7 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
         if now in observed or idx == 0 or idx == len(times)-1:
             from model import ensure_material_state
             ensure_material_state(operating,cohorts,now)
-            entry = _config_row(operating, cohorts, now, reference, wear_cumulative_t)
+            entry = _config_row(operating, cohorts, now, reference, wear_cumulative_t, details=capture_states)
             entry['production_t']=produced_t
             records.append(entry)
             if capture_states:

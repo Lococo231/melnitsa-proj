@@ -184,7 +184,7 @@ def _recommendation_view(window, result):
               'Нет подтверждённого допустимого плана: см. причину выше')
     window._workspace_recommendation_apply.setEnabled(bool(actions))
     window.sim_apply.setEnabled(bool(actions))
-    window.sim_apply.setText('Применить план догрузки/выгрузки')
+    window.sim_apply.setText('Внести план')
 
 
 def invalidate_recommendations(window):

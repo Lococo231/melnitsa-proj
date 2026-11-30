@@ -94,6 +94,48 @@ def rates(cfg, info, sub, mass, fill, materials):
     return (weights@selection)*(speed*loading*float(cfg['grindability']))[:,None]
 
 
+def charge_capacity_factor(cfg, infos, mass_kg, materials):
+    """Эмпирическая способность загрузки к помолу относительно новой загрузки."""
+    def scores(c, d, n):
+        if d <= cfg['retention_mm'] or n <= 0:
+            return 0., 0.
+        grind=materials[c['material']]['grind']
+        mass=n*mass_kg(c,d)
+        area=n*math.pi*(d/1000)**2
+        if c['type']=='Цильпебс':
+            area*=float(c.get('aspect',1.))+.5
+        return mass*grind*d*d/(d*d+50.**2), area*grind
+    ratios=[]
+    for info in infos:
+        ch=info['chamber']
+        actual=[scores(c,c['d'],c['n']) for c in info['cohorts']]
+        reference=[]
+        for c in cfg['media']:
+            if c['chamber']==ch and c['initial_t']>0:
+                d=float(c['diameter_mm'])
+                n=math.floor(c['initial_t']*1000/mass_kg(c,d)+.5)
+                reference.append(scores(c,d,n))
+        modes=(0,1) if len(infos)==1 else ((0,) if ch==1 else (1,))
+        for mode in modes:
+            a=sum(v[mode] for v in actual)
+            r=sum(v[mode] for v in reference)
+            ratios.append(min(1.,a/r) if r>0 else float(a>0))
+    return max(0.,min(ratios,default=0.))
+
+
+def granulometry_rows(points):
+    """Массовые доли внутренних классов, а не полные остатки."""
+    labels=[f'{lo:g}–{hi:g} мм, %' for hi,lo in zip(EDGES[:-1],EDGES[1:])]
+    rows=[]
+    for p in points:
+        comp=p['fractions']
+        rows.append({'Камера':p['chamber'],'Метраж от входа, м':p['position_m'],
+                     **{label:None if comp is None else float(comp[i])*100
+                        for i,label in enumerate(labels)},
+                     'Сумма, %':None if comp is None else 100*sum(comp)})
+    return rows
+
+
 def cell(inflow, selection, transport):
     """Треугольный стационарный баланс: масса т, потоки т/ч, скорости 1/ч."""
     source = inflow.copy()
@@ -229,6 +271,17 @@ Bᵢⱼ ∝ 0,55^(i−j−1), нормировка по дочерним кла�
 Неявный шаг h: Mᵢⁿ⁺¹ = (Mᵢⁿ/h + Fвхᵢ + ΣBᵢⱼSⱼMⱼⁿ⁺¹)/(1/h+vᵢ+Sᵢ);
 Fвыхᵢ = vᵢMᵢ. v = Qзад/Нₖ (1/ч), Hₖ — доля опорного запаса по объёму зоны.
 В следующую зону передаётся выходной поток предыдущей.</p>
+<h3>Производительность и состояние мелющих тел</h3>
+<p>Qзаг = Qзад × min(1, C₁/C₁₀, C₂/C₂₀).
+C₁ = Σ N m g D²/(D²+50²) — эффективная масса для ударного дробления, кг.
+C₂ = Σ N A g — активная поверхность тонкого помола, м².
+N — количество тел, m — масса тела, A — поверхность, D — текущий диаметр в мм,
+g — коэффициент размалывающей способности материала. Опора C₀ — исходная невработанная загрузка.
+В однокамерной мельнице учитываются обе составляющие. При нулевой опорной загрузке
+используется 0 для пустой камеры и 1 для непустой. Это предварительная эмпирическая связь,
+не измеренная заводская характеристика. Qвх ограничивается Qзаг, запасом и перегородкой;
+фактический выход определяется балансом материала, а не напрямую Qзаг.
+Допуск сравнения производительности с заданным минимумом — 0,01 т/ч.</p>
 <h3>Перегородка и выпуск</h3>
 <p>P(d) = max(0, 1−(d/10)²); vᵢ = vP(dᵢ) у перегородки.
 Классы ≥10 мм не проходят. Hзадерж = Σ(1−Pᵢ)Mᵢ.
@@ -237,7 +290,7 @@ Qфакт ≤ Qчист(1−z). Qчист = 100 т/ч, k = 1 — предвар�
 Равновесный корень u(1+a u) = Qчист/Qзад используется только для начального состояния.
 Далее dz/dt = kс k Hзадерж/(0,1Hопор)(1−z) − kс z, kс = 0,5 ч⁻¹.
 При фиксированном запасе на подшаге znew = zeq+(zold−zeq)exp(−(kз+kс)h).
-Сумма потоков через сито ограничивается численно. Переполнение ячеек вытесняет материал назад
+Сумма потоков через сито ограничивается численно (28 итераций при ограничении сита, 24 при ограничении подачи). Переполнение ячеек вытесняет материал назад
 в пределах той же камеры, вход ограничивается при достижении предела запаса 2Hопор.
 Баланс: ΣMnew−ΣMold = (Qвх−Qвых)h. До восьми неявных подшагов на шаг износа;
 при длительном шаге разрешение быстрых переходов ограничено.</p>
@@ -255,3 +308,28 @@ Sгеом = 6 Σ cᵢ/(ρdᵢ), м²/кг, dᵢ в м; Блейн ≈ 10 kB Sг�
 Функция селекции: <a href="https://www.sciencedirect.com/science/article/pii/0032591076800095">Austin et al., 1976</a>.
 Приведённые численные коэффициенты являются допущениями нашей реализации, не результатами этих публикаций.</p>
 """
+
+# Формула на отдельном контрастном блоке, пояснения ниже.
+import re as _re
+
+def _readable_formula(match):
+    lines=match.group(1).strip().splitlines()
+    if not lines:
+        return ''
+    equations=[]
+    explanation=[]
+    for line in lines:
+        # A separate row for each formula, not a single dense paragraph.
+        if any(symbol in line for symbol in (' = ', ' ≈ ', ' ≤ ')) and not explanation:
+            equations.append(line)
+        else:
+            explanation.append(line)
+    if not equations:
+        return '<p style="font-size:13pt; margin:9px 0">'+match.group(1)+'</p>'
+    rows=''.join('<tr><td bgcolor="#253b4b" style="font-size:15pt;color:#ffe39a">'+line+'</td></tr>' for line in equations)
+    return ('<table width="100%" cellspacing="0" cellpadding="9">'+rows+'</table>'
+            + ('<p style="font-size:12pt; margin:7px 0 15px">'+' '.join(explanation)+'</p>' if explanation else ''))
+
+FORMULAS = ('<html><head><style>body{font-family: sans-serif; font-size:12pt;} '
+            'h2{font-size:20pt;color:#79d5e5;} h3{font-size:15pt;color:#79d5e5;margin-top:20px;}</style></head><body>'
+            + _re.sub(r'<p>(.*?)</p>',_readable_formula,FORMULAS,flags=_re.S)+'</body></html>')

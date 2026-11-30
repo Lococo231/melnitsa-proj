@@ -403,6 +403,8 @@ def export_selected(window, selected: list[str], path: Path):
         quality = (active[2] if active is not None else
                    getattr(window, 'quality_data', None)) or {}
         if 'sample_table' in selected:
+            from spatial_model import granulometry_rows
+            payload['granulometry']=granulometry_rows(quality.get('spatial_profile',[]))
             columns = (['Точка', 'Расстояние по камерам, м', 'Камера'] +
                        [f'R{s:g}, %' for s in cfg['sieves_mm']])
             payload['sample_table'] = [
@@ -413,11 +415,13 @@ def export_selected(window, selected: list[str], path: Path):
         if 'start_table' in selected:
             payload['start_table'] = [
                 {column: _fmt(value) for column, value in row.items()}
-                for row in starting_media(cfg)
+                for row in (active[1]['cohort_results'] if active is not None else starting_media(cfg))
             ]
     if 'journal_tables' in selected:
         payload['journal_initial'] = _table_to_rows(window._workspace_initial)
         payload['journal_tables'] = {k: _table_to_rows(v) for k, v in getattr(window, '_workspace_log_tables', {}).items()}
+        from current_results_ui import history_rows
+        payload['journal_tables']['Показатели'] = history_rows(getattr(window,'_session_history_result',None))
     if 'current_config' in selected:
         payload['current_config'] = deepcopy(window.collect_config())
 
@@ -629,6 +633,7 @@ def install(MillWindow):
         if not combined or not combined.get('baseline'):
             return
         panel = window.sim_plot
+        if not panel.isVisible():return
         key = getattr(window, '_workspace_chart_picker', None)
         chart_key = key.currentData() if key is not None else 'sim0'
         if chart_key not in SIM_KEYS:
@@ -691,7 +696,7 @@ def install(MillWindow):
                 splitter.setStretchFactor(1, 2)
         # stop using auto text that suggests editable planning.
         if hasattr(self, 'sim_apply'):
-            self.sim_apply.setText('Перенести предложенные операции в журнал')
+            self.sim_apply.setText('Внести план')
         # drive the simulation view from combined segments.
         self._workspace_change_chart = lambda: _plot_simulation(self, _current_result_for_sim(self))
         workspace_ui._one_sim_chart = lambda window, result: _plot_simulation(window, result)
@@ -727,6 +732,8 @@ def install(MillWindow):
             # request history images for this generation.
             self._session_history_result = _combine_segments(self._sim_segments)
             _refresh_segment_log(self)
+            controller=getattr(self,'_live_controller',None)
+            if controller is not None:controller.mark()
         old_done(self, n, result)
         if self.right.tabs.currentIndex() == self.sim_tab_index:
             _plot_simulation(self, _current_result_for_sim(self))

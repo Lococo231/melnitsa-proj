@@ -40,7 +40,9 @@ def initial_state(cfg,infos,gross,mass_kg,materials):
     _,v,meta,first,_=grid(cfg,infos,gross,mass_kg,materials)
     caps=np.array([p['hold_ref_t'] for p in meta])*sp.parameter(cfg,'hold_limit_factor',2.,1.,20.)
     starts=[j for j,_,_ in first]
-    scale=min([1.]+[caps[j:k].sum()/max(stocks[j:k].sum(),1e-12) for j,k in zip(starts,starts[1:]+[len(stocks)])])
+    charge_limit=gross*sp.charge_capacity_factor(cfg,infos,mass_kg,materials)
+    scale=min([1.,charge_limit/max(r['gross_tph'],1e-12)]+
+              [caps[j:k].sum()/max(stocks[j:k].sum(),1e-12) for j,k in zip(starts,starts[1:]+[len(stocks)])])
     stocks*=scale
     _spread(stocks,caps,starts)
     scale2=min(1.,float(np.min(caps/np.maximum(stocks.sum(axis=1),1e-12))))
@@ -106,7 +108,7 @@ def _screen(source,s,v,dt,capacity):
     m,out=solve(1.)
     if out.sum()<=capacity: return m,out
     lo=0.; hi=1.
-    for _ in range(18):
+    for _ in range(28):
         mid=(lo+hi)/2
         _,ff=solve(mid)
         if ff.sum()>capacity: hi=mid
@@ -127,6 +129,7 @@ def advance(cfg,infos,gross,mass_kg,materials,state,dt):
     ratio=sp.parameter(cfg,'screen_clog_ratio',1.,0,100)
     clear=sp.parameter(cfg,'screen_clear_h',.5,.001,100)
     max_hold=float(caps.sum())
+    charge_limit=gross*sp.charge_capacity_factor(cfg,infos,mass_kg,materials)
     ref=max(float(cfg['material_hold_t'])*.1,1e-9)
     z=sp.parameter(state,'clog_fraction',0.,0,1) if screen is not None else 0.
     last_out=float(state['last_out_tph'])
@@ -158,12 +161,12 @@ def advance(cfg,infos,gross,mass_kg,materials,state,dt):
                     current=v[j]*nxt[j]
             _spread(nxt,caps,starts)
             return nxt,float(current.sum())
-        q=min(gross,max(0.,(max_hold-old_total)/h+last_out))
+        q=min(charge_limit,max(0.,(max_hold-old_total)/h+last_out))
         nxt,out=solve(q)
         if np.any(nxt.sum(axis=1)>caps+1e-8) and q>0:
             lo=0.; hi=q
             best,best_out=solve(0.)
-            for _ in range(12):
+            for _ in range(24):
                 mid=(lo+hi)/2
                 trial,trial_out=solve(mid)
                 if np.any(trial.sum(axis=1)>caps+1e-8): hi=mid
@@ -201,6 +204,7 @@ def snapshot(cfg,infos,gross,mass_kg,materials,state):
         points.append(dict(p,fractions=normalized(a[j]),hold_t=float(a[j].sum())))
     retained=float(np.dot(a[screen],1-np.maximum(0,1-(sp.MID/10)**2))) if screen is not None else 0.
     return dict(points=points,product=normalized(out[-1]),gross_tph=float(out[-1].sum()),
+                charge_capacity_tph=gross*sp.charge_capacity_factor(cfg,infos,mass_kg,materials),
                 feed_tph=float(state['last_feed_tph']),clog_fraction=z,screen_capacity_tph=capacity,
                 screen_flow_tph=float(out[screen].sum()) if screen is not None else None,
                 retained_t=retained,material_hold_t=float(a.sum()),blocked=not bool(out[-1].sum()>1e-12),

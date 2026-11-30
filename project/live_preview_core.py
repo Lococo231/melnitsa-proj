@@ -57,38 +57,29 @@ def _execute(part, cfg, run=None):
 
 
 def calculate_preview(cfg: dict, parallel: bool = True) -> dict:
-    """Compute same wear, fineness and reload equations as existing GUI.
-
-    Parallel independent tasks: wear + initial quality, then final quality +
-    recommendation. If spawn/pickle fails, fall back to the same pure functions.
-    """
+    """Только текущий срез, без исполнения плана и интегрирования по времени."""
     cfg=deepcopy(cfg)
+    state=cfg.pop('_preview_state',None)
+    shadow={**cfg,'horizon_h':0.,'manual_reloads':[],'throughput_schedule':[]}
+    failure=None
     if parallel:
         try:
-            pool=_pool()
-            wear_future=pool.submit(_execute,'wear',cfg)
-            input_future=pool.submit(_execute,'input_quality',cfg)
-            run=wear_future.result()
-            feed_quality=input_future.result()
-            out_future=pool.submit(_execute,'final_quality',cfg,run)
-            reco_future=pool.submit(_execute,'recommendations',cfg,run)
-            quality=out_future.result()
-            reco=reco_future.result()
-            return {'cfg':cfg,'run':run,'quality':quality,'reco':reco,
-                    'feed_quality':feed_quality,'parallel':True,
-                    'workers':workers_available()}
-        except Exception as e:
-            # If one subprocess crashed, old executor may be unusable.
+            run,quality=_pool().submit(_current_slice,shadow,state).result()
+        except Exception as exc:
             shutdown()
-            failure=str(e)
+            failure=str(exc)
+            parallel=False
+            run,quality=_current_slice(shadow,state)
     else:
-        failure=None
-    run=_execute('wear',cfg)
-    return {'cfg':cfg,'run':run,
-            'quality':_execute('final_quality',cfg,run),
-            'reco':_execute('recommendations',cfg,run),
-            'feed_quality':_execute('input_quality',cfg),
-            'parallel':False,'workers':1,'warning':failure}
+        run,quality=_current_slice(shadow,state)
+    return {'cfg':cfg,'run':run,'quality':quality,'reco':[],
+            'feed_quality':quality,'parallel':parallel,'workers':1,'warning':failure}
+
+
+def _current_slice(cfg,state):
+    from model import simulate_wear,quality_at
+    run=simulate_wear(cfg,initial_state=state)
+    return run,quality_at(cfg,run['cohorts'],samples=14,state=run['material_state'])
 
 
 def overview_config(cfg:dict, hours:float) -> dict:

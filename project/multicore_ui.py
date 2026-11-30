@@ -42,18 +42,7 @@ class MultiJob(QRunnable):
                 parallel=True, max_actions=3,
                 progress_callback=lambda stage,info:
                     self.signals.progress.emit(self.number,stage,info))
-            self.signals.progress.emit(self.number, 'render',
-                                       {'message':'Подготовка временных графиков на нескольких ядрах…'})
-            try:
-                pictures, count, warning = render_timeline_images(result,groups=('sim',))
-                result['_plot_images'] = pictures
-                result['plot_workers'] = count
-                if warning:
-                    result['plot_warning'] = warning
-            except Exception as exc:
-                # Не пропускать расчёт целиком из-за единичной проблемы Agg:
-                # Qt умеет отрисовать старый Matplotlib-график как fallback.
-                result['plot_warning'] = str(exc)
+            # Временные графики строятся по выбранному показателю в журнале.
             self.signals.completed.emit(self.number, result)
         except Exception as exc:
             self.signals.failed.emit(self.number, str(exc))
@@ -202,7 +191,7 @@ def _status(window,result):
     msg+='\nБлейн и выпуск расчётные; параметры транспорта и засорения требуют заводской калибровки. Проверить решение с технологом.'
     window.sim_status.setText(msg)
     window.sim_status.setStyleSheet('color:#ff8585' if bad and not actions else 'color:#8ddfc5')
-    window.sim_apply.setText('Перенести предложенные операции в журнал')
+    window.sim_apply.setText('Внести план')
     window.sim_apply.setEnabled(bool(actions))
     if actions:
         table=[]

@@ -779,7 +779,7 @@ class MillWindow(QMainWindow):
         self.derived_label = QLabel('F80: —   ·   P80: —   ·   Wi эксплуатации: —')
         self.derived_label.setWordWrap(True)
         layout.addWidget(self.derived_label)
-        info = QLabel('Средний Ø — диаметр МЕЛЮЩИХ ТЕЛ, а не камеры. Внутренний диаметр камеры остаётся постоянным. Q(t) изменяется только по заданному графику подачи.')
+        info = QLabel('Средний Ø — диаметр МЕЛЮЩИХ ТЕЛ, а не камеры. Внутренний диаметр камеры остаётся постоянным. Фактический выпуск зависит от состояния загрузки, материала и перегородки.')
         info.setWordWrap(True)
         layout.addWidget(info)
 
@@ -1131,6 +1131,8 @@ from live_multicore_ui import install as install_live_multicore_ui
 install_live_multicore_ui(MillWindow)
 from steady_plot_ui import install as install_steady_plot_ui
 install_steady_plot_ui(MillWindow, PlotPanel)
+from current_results_ui import install as install_current_results
+install_current_results(MillWindow, PlotPanel)
 
 def main():
     app = QApplication.instance() or QApplication(sys.argv)

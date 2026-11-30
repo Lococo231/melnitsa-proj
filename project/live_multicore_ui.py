@@ -134,7 +134,9 @@ class PreviewController(QObject):
         self.latest['preview']=None
         self.latest['overview']=None
         self.timer.start()
-        self.overview_timer.start()
+        self.overview_timer.stop()
+        if hasattr(self.window,'_workspace_overview_hint'):
+            self.window._workspace_overview_hint.setText('Параметры изменились — ожидается текущий расчёт.')
 
     def submit(self,kind):
         w=self.window
@@ -142,8 +144,14 @@ class PreviewController(QObject):
             return
         try:
             cfg=deepcopy(w.collect_config())
+            segments=getattr(w,'_sim_segments',[])
+            if segments and w._segment_continue.isChecked():
+                from operation_timeline import continuation_config
+                last=segments[-1]
+                cfg['_preview_state']=continuation_config(cfg,last['result'],last['snapshot'])['_continuation']
         except Exception as e:
             w.statusBar().showMessage('Проверьте ввод: '+str(e))
+            w._workspace_overview_hint.setText(str(e))
             return
         hrs=(w.overview_hours.value() if kind=='overview'
              else 0.)
@@ -189,14 +197,14 @@ class PreviewController(QObject):
                 w.run_data=run
                 w.quality_data=quality
                 w._set_lab(cfg)
-                w._draw_results(cfg,run,quality,reco)
                 w._preview_payload_version=version
+                w._draw_results(cfg,run,quality,reco)
                 if w.right.tabs.currentIndex()==0 and w._overview_cached is not None:
                     workspace_ui._overview_plot(w,w._overview_cached)
                 extra=(' (один процесс)' if not value['parallel'] else
                        f' ({value["workers"]} вычислительных ядра)')
                 w.statusBar().showMessage(
-                    f'Графики обновлены: {len(run["rows"])} точек'+extra)
+                    'Текущее состояние рассчитано в фоновом процессе' if value['parallel'] else 'Текущее состояние рассчитано')
         if self.latest[kind] is not None:
             self._dispatch(kind)
 
@@ -372,8 +380,7 @@ def install(MillWindow):
             ('completed','failed','progress','charts_ready','charts_failed'))
         window._shutting_down=False
         window._shutdown_controller=_ShutdownController(window)
-        window.overview_hours.valueChanged.connect(
-            lambda *_:window._live_controller.overview_timer.start())
+        window._segment_continue.toggled.connect(lambda *_:window._live_controller.mark())
         # Old auto timer may have been set to 130ms. New calculate()
         # uses background processes, and the debounce prevents flooding.
         window._timer.setInterval(1000)
@@ -423,7 +430,7 @@ def install(MillWindow):
         window._timer.stop()
         window._live_controller.timer.stop()
         window._live_controller.submit('preview')
-        window._live_controller.overview_timer.start()
+        window._live_controller.overview_timer.stop()
 
     def close(window,event):
         controller=getattr(window,'_shutdown_controller',None)

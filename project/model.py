@@ -390,17 +390,21 @@ def advance_wear(cfg, cohorts, ref_w, start, end):
     return wear,produced
 
 
-def simulate_wear(cfg:dict) -> dict:
+def simulate_wear(cfg:dict, *, initial_state=None) -> dict:
     validate(cfg)
     cfg=deepcopy(cfg)
     cfg.pop('_material_state',None)
     base_q=throughput(cfg)["product_tph"]
-    cohorts=initial_cohorts(cfg)
+    if initial_state is not None and cfg['horizon_h']!=0:
+        raise ValueError('Перенос состояния в обзор допустим только для текущего среза')
+    cohorts=initial_cohorts(cfg) if initial_state is None else deepcopy(initial_state['cohorts'])
+    if initial_state is not None:
+        cfg['_material_state']=deepcopy(initial_state['material_state'])
     if not cohorts:raise ValueError("Нужно добавить хотя бы одну фракцию мелющих тел")
     baseline=chamber_info(cfg,cohorts)
     # Поверхность ЗДОРОВОЙ стартовой загрузки — опорная для GMCR (г/т).
     ref_weights=make_weights(cfg,cohorts,baseline,use_factors=False)
-    w_ref=sum(ref_weights)
+    w_ref=sum(ref_weights) if initial_state is None else float(initial_state['reference_weight'])
     if w_ref<=0: raise ValueError("Нет мелющих тел выше диаметра выбраковки")
     initial_mass=sum(cohort_mass(c) for c in cohorts)
     hist=[]
@@ -411,7 +415,7 @@ def simulate_wear(cfg:dict) -> dict:
     events=[]
     scheduled=sorted(cfg.get("manual_reloads",[]),key=lambda v:canonical_hour(v.get("hour",0)))
     scheduled_index=0
-    loss_sum=0.0
+    loss_sum=0.0 if initial_state is None else 1000*float(initial_state['wear_cumulative_t'])
     horizon=float(cfg["horizon_h"])
     steps=max(1,math.ceil(horizon/max(cfg["step_h"],horizon/400 if horizon else .01)))
     grid={0.,canonical_hour(horizon)}
@@ -419,7 +423,7 @@ def simulate_wear(cfg:dict) -> dict:
     grid.update(canonical_hour(r['hour']) for r in scheduled if 0<r['hour']<horizon)
     grid.update(canonical_hour(r['hour']) for r in cfg.get('throughput_schedule',[]) if 0<r['hour']<horizon)
     times=sorted(grid)
-    production_sum=0.
+    production_sum=0. if initial_state is None else float(initial_state['production_t'])
     for index,t0 in enumerate(times):
         # Добавленные тела — новая партия с НАЧАЛЬНЫМ диаметром
         while scheduled_index<len(scheduled) and canonical_hour(scheduled[scheduled_index].get("hour",0))<=t0:
@@ -655,6 +659,7 @@ def quality_at(cfg:dict, cohorts:list[dict], samples:int=14, *, state=None) -> d
                 blaine_proxy=spatial.blaine(product,cfg) if available else 0.,
                 quality_available=available,product_tph=effective,
                 requested_product_tph=request['product_tph'],
+                charge_capacity_tph=result['charge_capacity_tph']/(1+cfg['recycle_ratio']),
                 mill_feed_tph=result['feed_tph'],mill_out_tph=result['gross_tph'],clog_fraction=result['clog_fraction'],
                 screen_capacity_tph=result['screen_capacity_tph'],screen_flow_tph=result['screen_flow_tph'],
                 retained_t=result['retained_t'],material_hold_t=result['material_hold_t'],chamber_hold_t=result['chamber_hold_t'],
