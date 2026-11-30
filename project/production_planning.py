@@ -123,61 +123,70 @@ def _distance(report: list[dict]) -> float:
     return total
 
 
-def plan_reload(cfg: dict, run: dict, max_fill: float = 0.40) -> dict:
-    """Перебор долей восстановления массы на КОНЕЦ горизонта.
-
-    Повторный запуск simulate_wear не нужен: проверяется оперативная догрузка
-    в текущие изношенные когорты, без исторической фальсификации. Q ограничено пространственной моделью; сохранение Q в будущем не гарантируется.
-    """
-    finish = float(cfg['horizon_h'])
-    operating_cfg = config_at_time(cfg, finish)
-    q = throughput_at(cfg, finish)
-    current = quality_at(operating_cfg, run['cohorts'])
-    baseline_check = assessments(cfg, current, q)
-    shortfalls = _shortfall_rows(cfg, run)
-    if all(x['ok'] for x in baseline_check):
-        return dict(status='Нормы расчётной модели соблюдены; технологическая догрузка не требуется',
-                    feasible=True, rows=[], total_t=0.0, quality=current,
-                    checks=baseline_check, fill=chamber_info(cfg, run['cohorts']),
-                    scale=0.0, evaluated=1)
-    if not shortfalls:
-        return dict(status='Нормы не выполнены; восстановить исходную массу нечем. Нужна смена состава загрузки или режима.',
-                    feasible=False, rows=[], total_t=0.0, quality=current,
-                    checks=baseline_check, fill=chamber_info(cfg, run['cohorts']),
-                    scale=0.0, evaluated=1)
-    best = None
-    count = 0
-    # Только восстановления потерянной массы, без неограниченного переполнения.
-    for scale in (0., 0.25, 0.50, 0.75, 1., 1.25, 1.5, 2.):
-        extra, media = _extra_cohorts(cfg, shortfalls, scale)
-        all_cohorts = run['cohorts'] + extra
-        fill = chamber_info(cfg, all_cohorts)
-        if any(c['fill_j'] > max_fill for c in fill):
-            continue
-        quality = quality_at(operating_cfg, all_cohorts)
-        checks = assessments(cfg, quality, q)
-        count += 1
-        total = sum(row['initial_t'] for row in media)
-        candidate = dict(scale=scale, quality=quality, checks=checks, fill=fill,
-                         rows=media, total_t=total, feasible=all(x['ok'] for x in checks),
-                         penalty=_distance(checks))
-        if best is None or (candidate['feasible'] and not best['feasible']) or (
-            candidate['feasible'] == best['feasible'] and
-            ((candidate['total_t'] < best['total_t']) if candidate['feasible']
-             else (candidate['penalty'],candidate['total_t']) < (best['penalty'],best['total_t']))):
-            best = candidate
-        if candidate['feasible']:
-            break  # возрастающая масса: первая удовлетворяющая цель минимальна в сетке
-    if best is None:
-        return dict(status='Догрузка по проверенным сценариям запрещена: превышен предел заполнения камер',
-                    feasible=False, rows=[], total_t=0.0, quality=current,
-                    checks=baseline_check, fill=chamber_info(cfg, run['cohorts']),
-                    scale=0.0, evaluated=0)
-    outcome = 'Расчётный сценарий найден; требуется подтверждение технолога и лаборатории' if best['feasible'] else (
-        'Целевые показатели не достигнуты ни одним проверенным вариантом восстановления массы; '
-        'предложение НЕ является решением по нормативам')
-    best['status'] = outcome
-    best['evaluated'] = count
+def plan_reload(cfg:dict,run:dict,max_fill:float=.40,*,hour=None,forecast_h=24.) -> dict:
+    """Подбор догрузки из текущего состояния при неизменном режиме, с проверкой будущего."""
+    from model import state_at_hour,advance_wear,ensure_material_state
+    from shift_simulation import _candidates,_change_media
+    hour=float(run['rows'][-1]['hours'] if hour is None else hour)
+    forecast_h=float(forecast_h)
+    if not math.isfinite(forecast_h) or not .25<=forecast_h<=168:
+        raise ValueError('Горизонт прогноза: 0,25–168 ч')
+    operating,cohorts=state_at_hour(run,hour)
+    operating['throughput_schedule']=[]
+    operating['manual_reloads']=[]
+    ensure_material_state(operating,cohorts,hour)
+    ref=run['reference_weight']
+    recovery=min(4.,forecast_h/2)
+    times=sorted({0.,recovery,forecast_h}|{forecast_h*i/8 for i in range(1,8)})
+    def trial(actions):
+        conf=deepcopy(operating); bodies=deepcopy(cohorts)
+        for a in actions:_change_media(conf,bodies,a)
+        fills=chamber_info(conf,bodies)
+        if any(z['fill_j']>max_fill for z in fills):return None
+        checks=[]; quality=None; worst=0.; valid=True
+        for i,t in enumerate(times):
+            if i:advance_wear(conf,bodies,ref,hour+times[i-1],hour+t)
+            if t+1e-9<recovery:continue
+            quality=quality_at(conf,bodies,samples=1)
+            checks=assessments(conf,quality)
+            valid=valid and all(x['ok'] for x in checks)
+            worst=max(worst,_distance(checks)+(0 if quality['quality_available'] else 100))
+        mass=sum(a['tons'] for a in actions)
+        return dict(actions=actions,rows=[{**a['target'],'drum':1,'initial_t':a['tons']} for a in actions],
+                    total_t=mass,quality=quality,checks=checks,fill=fills,feasible=valid,penalty=worst,scale=0.)
+    base=trial([])
+    if base is None:
+        return dict(status='Начальное заполнение выше допустимого. Нужна выгрузка.',feasible=False,
+                    rows=[],total_t=0.,quality=quality_at(operating,cohorts),checks=[],fill=chamber_info(operating,cohorts),evaluated=0,scale=0.)
+    best=base; evaluated=1
+    if not base['feasible']:
+        raw=[a for a in _candidates(operating,cohorts,hour) if a['direction']=='add']
+        groups={}
+        for a in raw:
+            k=tuple(a['target'].values());groups.setdefault(k,[]).append(a)
+        candidates=[g[i] for i in range(4) for g in groups.values() if i<len(g)][:64]
+        def rank(r):
+            return (not r['feasible'],r['total_t'] if r['feasible'] else r['penalty'],r['total_t'])
+        scored=[]
+        for a in candidates:
+            r=trial([a]);evaluated+=1
+            if r is not None:scored.append(r)
+        scored.sort(key=rank)
+        if scored and rank(scored[0])<rank(best):best=scored[0]
+        if not best['feasible']:
+            for i,left in enumerate(scored[:6]):
+                for right in scored[i+1:10]:
+                    a,b=left['actions'][0],right['actions'][0]
+                    if a['target']==b['target']:continue
+                    r=trial([a,b]);evaluated+=1
+                    if r is not None and rank(r)<rank(best):best=r
+    best['evaluated']=evaluated
+    best['valid_from']=hour+recovery
+    best['valid_to']=hour+forecast_h
+    best['status']=(f"Нормы выполняются на контрольных точках с {hour+recovery:g} по {hour+forecast_h:g} ч; "
+        "режим постоянный, требуется заводская проверка." if best['feasible'] else
+        "Допустимая догрузка среди проверенных вариантов не найдена. Проверьте режим и возможность выгрузки.")
+    if not best['feasible']:best['rows']=[];best['total_t']=0.
     return best
 
 

@@ -206,9 +206,15 @@ def _candidates(cfg: dict, cohorts: list[dict], hour: float, limit: int = 160):
     seen_actions = set()
     infos = chamber_info(cfg, cohorts)
     fill_by_ch = {x['chamber']: x['fill_j'] for x in infos}
-    for c in cohorts:
-        if not c['n']:
-            continue
+    templates=list(cohorts)+[{**r,'d0':r['diameter_mm']} for r in cfg['media']]
+    for info in infos:
+        ch=info['chamber']
+        base=next((r for r in cfg['media'] if r['chamber']==ch),None)
+        if base is None: continue
+        sizes=(90,80,70,60,50,40) if len(infos)==2 and ch==1 else (50,40,30,25,20,17)
+        if len(infos)==1: sizes=(90,80,70,60,50,40,30,25,20,17)
+        templates.extend({**base,'d0':float(d)} for d in sizes if d>cfg['retention_mm'])
+    for c in templates:
         key = _group_key(c)
         if key in seen:
             continue
@@ -222,8 +228,8 @@ def _candidates(cfg: dict, cohorts: list[dict], hour: float, limit: int = 160):
         row = dict(zip(('chamber','type','material','diameter_mm','aspect'), key))
         row['drum'] = 1
         for direction in ('add','remove'):
-            for fraction in (.05,.10,.15,.20,.25,.30,.35):
-                desired_t = max(nominal_t, live_t) * fraction
+            amounts=sorted({max(nominal_t,live_t)*f for f in (.05,.10,.20,.35)}|{.5,1.,2.,4.})
+            for desired_t in amounts:
                 if direction == 'add':
                     pieces = piece_count(row, desired_t)
                     real_t = mass_for_count_t(row, pieces)

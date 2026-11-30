@@ -20,7 +20,8 @@ def analysis_hours(result: dict) -> float:
 
 
 def _sum_production(rows):
-    # The timeline grid contains Q change events; left rectangle integration.
+    if rows and all('production_t' in r for r in rows):
+        return [float(r['production_t']) for r in rows]
     running = 0.0
     cumulative = [0.0]
     for first, second in zip(rows, rows[1:]):
@@ -70,7 +71,7 @@ def recommendation(result: dict, cfg: dict) -> dict:
         duration = float(actions[0].get('valid_hours', 0.0))
         headline = f'Подобрано операций: {len(actions)}. Действуют с часа {actions[0]["hour"]:g}.'
         reason = (f'Среди проверенных вариантов этот план удерживает показатели в целях '
-                  f'{duration:g} ч после вмешательства; первое исходное отклонение — '
+                  f'{duration:g} ч с часа {actions[0].get("valid_from",actions[0]["hour"]):g}; первое исходное отклонение — '
                   f'{when:g} ч ({violations}). Целые штуки и заполнение камер проверены. '
                   'Поиск ограничен максимум тремя одновременными операциями и '
                   'дискретными контрольными точками; глобальный оптимум не доказан.')
@@ -78,10 +79,9 @@ def recommendation(result: dict, cfg: dict) -> dict:
     if result.get('blocked_by_throughput') or any(
             'производительност' in str(x).lower()
             for row in result.get('baseline', []) for x in row.get('violations', [])):
-        reason = ('Минимальный выпуск Q нарушен. В текущей модели Q задаётся '
-                  'подачей и не зависит от изменения количества шаров. Поэтому '
-                  'догрузка не может математически устранить это отклонение. '
-                  'Проверьте фактическую подачу, Q(t) и требуемый минимум.')
+        reason = ('Минимальный выпуск Q нарушен, подходящая коррекция не найдена. '
+                  'Проверьте заданную подачу, засорение и пропускную способность '
+                  'перегородки, эффективность помола первой камеры и требуемый минимум.')
     else:
         reason = ('Не найдена допустимая комбинация из проверенных одиночных, парных '
                   'или тройных операций. Возможные причины: недостаточное/избыточное '

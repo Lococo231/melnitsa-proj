@@ -224,6 +224,9 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
     states = {}
     logs = {'cement_changes': [], 'media_changes': [], 'parameter_changes': []}
     wear_cumulative_t = 0. if resume is None else float(resume[2])
+    produced_t=float(operating.get('_production_t',0.))
+    recovery_until=times[0]+float(operating.get('reload_recovery_h',4.)) if times else 0.
+    recovered=False
     days_hours = float(operating.get('simulation_hours_per_day', 8))
     times = sorted({canonical_hour(t) for t in times})
     observed = {canonical_hour(t) for t in observed}
@@ -307,17 +310,23 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
                 'Изменение, т': _group_mass(cohorts, target) - before_t,
                 'Изменение, шт': _group_count(cohorts, target) - before_n})
         if now in observed or idx == 0 or idx == len(times)-1:
+            from model import ensure_material_state
+            ensure_material_state(operating,cohorts,now)
             entry = _config_row(operating, cohorts, now, reference, wear_cumulative_t)
+            entry['production_t']=produced_t
             records.append(entry)
             if capture_states:
                 states[now] = deepcopy(cohorts)
                 if runtime_states is not None:
                     runtime_states[now] = deepcopy(operating)
-            if stop_at_first_failure and not entry['ok']:
+            recovered=recovered or entry['ok']
+            if stop_at_first_failure and not entry['ok'] and (recovered or now>=recovery_until):
                 return records, states, logs
         if idx < len(times)-1:
-            worn,_ = _wear_step(operating, cohorts, reference, now, times[idx+1])
+            worn,produced = _wear_step(operating, cohorts, reference, now, times[idx+1])
             wear_cumulative_t += worn/1000.
+            produced_t+=produced
+            operating['_production_t']=produced_t
     return records, states, logs
 
 
@@ -368,11 +377,14 @@ def _evaluate_trial(indexed_actions, context):
         return index, {'duration': 0., 'distance': float('inf'), 'error': True}
     if not records:
         return index, {'duration': 0., 'distance': float('inf'), 'error': True}
-    failing = next((row for row in records if not row['ok']), None)
-    duration = (float(failing['hour']) if failing else end) - start
-    distance = _violation_distance(failing, operating) if failing else 0.
-    return index, {'duration': max(0., duration), 'distance': distance,
-                   'error': False}
+    first=next((i for i,row in enumerate(records) if row['ok']),None)
+    recovery=float(records[first]['hour']) if first is not None else end
+    if first is None or recovery>start+float(operating.get('reload_recovery_h',4.))+1e-9:
+        return index, {'duration':0.,'distance':_violation_distance(records[-1],operating),'error':False,'valid_from':None}
+    failing=next((row for row in records[first+1:] if not row['ok']),None)
+    duration=(float(failing['hour']) if failing else end)-recovery
+    distance=_violation_distance(failing,operating) if failing else 0.
+    return index, {'duration':max(0.,duration),'distance':distance,'error':False,'valid_from':recovery}
 
 
 def _eval_trial(indexed_actions):
@@ -663,14 +675,15 @@ def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
     prefix = [row for row in baseline if row['hour'] < when]
     result['optimized'] = prefix + suffix
     result['actions'] = [{**a, 'valid_hours':best['metric']['duration'],
-                          'valid_to':when+best['metric']['duration']} for a in actions]
+                          'valid_from':best['metric']['valid_from'],
+                          'valid_to':best['metric']['valid_from']+best['metric']['duration']} for a in actions]
     # В старых формах .action означает ОДНО действие; смешанный план передаём
     # через .actions, чтобы случайно не записать лишь первую догрузку.
     result['action'] = result['actions'][0] if len(actions)==1 else None
     result['status'] = ('Предложена ' + ('одиночная коррекция' if len(actions)==1
                        else f'комбинация из {len(actions)} операций') + ': '
                        f'{best["metric"]["duration"]:g} ч в заданных пределах '
-                       'после вмешательства на контрольной сетке. '
+                       f'с часа {best["metric"]["valid_from"]:g} на контрольной сетке. '
                        'Подбор ограничен фракциями и моментом первого нарушения.')
     return result
 

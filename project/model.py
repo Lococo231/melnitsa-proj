@@ -400,6 +400,7 @@ def simulate_wear(cfg:dict) -> dict:
             cohorts.append({**row,"initial_t":actual_t,"id":len(cohorts),"batch":scheduled_index,"n":number,"d":row["diameter_mm"],"d0":row["diameter_mm"],"initial_kg":actual_t*1000,"cumulative_loss_kg":0})
             events.append({"hour":t0,**row,"tons":actual_t,"count":number})
         # Every boundary snapshot is post-event, including 0 and the horizon.
+        ensure_material_state(cfg,cohorts,t0)
         quality=quality_at(config_at_time(cfg,t0),cohorts,samples=1)
         Q=quality['product_tph']
         row=snapshot(cohorts,cfg,t0,production_sum,loss_sum,Q)
@@ -472,7 +473,7 @@ def recommends(cfg:dict, run:dict) -> list[dict]:
         out.append({"Барабан":dr,"Камера":ch,"Тип":typ,"Материал":mat,
                     "Ø, мм":diam,"Потеря массы, т":deficit/1000,"Износ, %":pct,
                     "Догрузить, шт":num,"Догрузить, т":num*piece_kg/1000,
-                    "Рекомендация":"Восстановить исходную массу фракции; сверить с J и технологом"})
+                    "Рекомендация":"Массовый дефицит, не технологический план; используйте прогноз догрузки"})
     return sorted(out,key=lambda x:(x["Барабан"],x["Камера"],-x["Ø, мм"]))
 
 
@@ -563,6 +564,13 @@ def operating_bond_index(power_kw:float,product_tph:float,f80_um:float,p80_um:fl
     if min(power_kw,product_tph,f80_um,p80_um)<=0 or p80_um>=f80_um:return None
     denom=10*(1/math.sqrt(p80_um)-1/math.sqrt(f80_um))
     return (power_kw/product_tph)/denom if denom>0 else None
+
+def ensure_material_state(cfg,cohorts,hour):
+    if cfg.get('_material_state') is None:
+        operating=config_at_time(cfg,hour)
+        cfg['_material_state']=transient.initial_state(operating,chamber_info(cfg,cohorts),
+            throughput(operating)['mill_feed_tph'],mass_kg,MATERIALS)
+
 
 def quality_at(cfg:dict, cohorts:list[dict], samples:int=14, *, state=None) -> dict:
     """Единый пространственный расчёт для графиков, симуляций и оптимизации."""

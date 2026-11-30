@@ -161,3 +161,42 @@ def install_menu(window):
     window.model_menu.addAction('Распределение по длине и наработке…',lambda:show_spatial(window))
     window.model_menu.addAction('Импорт и сравнение заводских диаграмм…',lambda:show_diagrams(window))
     window.model_menu.addAction('Коэффициенты пространственной модели…',lambda:show_parameters(window))
+    window.model_menu.addAction('Прогноз догрузки на выбранном часу…',lambda:show_forecast(window))
+
+
+def show_forecast(window):
+    from concurrent.futures import ThreadPoolExecutor
+    from PySide6.QtCore import QTimer
+    from production_planning import plan_reload
+    try:run=_payload(window)
+    except ValueError as exc:
+        QMessageBox.warning(window,'Прогноз догрузки',str(exc));return
+    d,l=_dialog(window,'Прогноз догрузки в текущем состоянии')
+    hour=_hour(l,run)
+    form=QFormLayout();l.addLayout(form)
+    horizon=QDoubleSpinBox();horizon.setRange(.25,168);horizon.setValue(24);horizon.setSuffix(' ч')
+    form.addRow('Прогноз при постоянном режиме',horizon)
+    note=QLabel('Проверяются варианты догрузки и переходный процесс. Никакие операции автоматически не применяются.')
+    note.setWordWrap(True);l.addWidget(note)
+    button=QPushButton('Подобрать');l.addWidget(button)
+    table=QTableWidget();l.addWidget(table)
+    pool=ThreadPoolExecutor(max_workers=1);timer=QTimer(d);timer.setInterval(100)
+    future=None
+    def start():
+        nonlocal future
+        button.setEnabled(False);hour.setEnabled(False);horizon.setEnabled(False)
+        table.setRowCount(0);note.setText('Расчёт вариантов…')
+        future=pool.submit(plan_reload,run['config'],run,hour=hour.value(),forecast_h=horizon.value())
+        timer.start()
+    def poll():
+        if future is None or not future.done():return
+        timer.stop();button.setEnabled(True);hour.setEnabled(True);horizon.setEnabled(True)
+        try:
+            result=future.result()
+            note.setText(result['status']+f" Проверено вариантов: {result['evaluated']}.")
+            _table(table,['Камера','Тип','Материал','Диаметр, мм','Догрузка, т'],
+                [[r['chamber'],r['type'],r['material'],r['diameter_mm'],r['initial_t']] for r in result['rows']])
+        except Exception as exc:note.setText(str(exc))
+    button.clicked.connect(start);timer.timeout.connect(poll)
+    try:d.exec()
+    finally:timer.stop();pool.shutdown(wait=False,cancel_futures=True)
