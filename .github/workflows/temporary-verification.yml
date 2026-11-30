@@ -1,0 +1,76 @@
+name: Временная проверка приложения
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/temporary-verification.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      QT_QPA_PLATFORM: offscreen
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - run: python -m compileall -q main.py project
+      - name: Расчётное ядро
+        run: |
+          PYTHONPATH=project python - <<'PY'
+          from copy import deepcopy
+          from time import perf_counter
+          import numpy as np
+          from model import default_config, simulate_wear, quality_at, initial_cohorts
+          from operation_timeline import simulate_operation_timeline, continuation_config
+          from production_planning import plan_reload
+          cfg=default_config()
+          cfg.update(simulation_days=1,simulation_hours_per_day=4,step_h=1)
+          first=simulate_operation_timeline(cfg,optimize=False,parallel=False)
+          second=simulate_operation_timeline(continuation_config(cfg,first,cfg),optimize=False,parallel=False)
+          whole=simulate_operation_timeline({**cfg,'simulation_days':2},optimize=False,parallel=False)
+          a,b=second['final_state'],whole['final_state']
+          np.testing.assert_allclose(a['material_state']['stocks_t'],b['material_state']['stocks_t'],rtol=1e-8,atol=1e-9)
+          np.testing.assert_allclose([c['d'] for c in a['cohorts']],[c['d'] for c in b['cohorts']],rtol=1e-8)
+          np.testing.assert_allclose([a['production_t'],a['wear_cumulative_t']],[b['production_t'],b['wear_cumulative_t']],rtol=1e-8)
+          print('CONTINUATION_OK',a['production_t'],a['wear_cumulative_t'])
+          reload={**cfg['media'][0],'hour':1.,'tons':.1}
+          cfg1={**cfg,'manual_reloads':[reload]}
+          one=simulate_operation_timeline(cfg1,optimize=False,parallel=False)
+          two=simulate_operation_timeline(continuation_config(cfg1,one,cfg1),optimize=False,parallel=False)
+          assert len(two['final_state']['cohorts'])==len(one['final_state']['cohorts'])
+          print('RELOAD_ONCE_OK')
+          cfg_long={**cfg,'horizon_h':1000.,'step_h':10.}
+          t=perf_counter(); run=simulate_wear(cfg_long); print('WEAR_1000_H_SEC',perf_counter()-t,run['throughput'])
+          state=run['material_state']
+          np.testing.assert_allclose(np.sum(state['stocks_t']),state['initial_stock_t']+state['cumulative_feed_t']-state['cumulative_out_t'],rtol=1e-7,atol=1e-5)
+          t=perf_counter(); plan=plan_reload(cfg_long,run,hour=1000.,forecast_h=24.)
+          print('RELOAD_24_H_SEC',perf_counter()-t,plan['evaluated'],plan['status'])
+          t=perf_counter(); out=simulate_operation_timeline(cfg,optimize=True,parallel=False,candidate_limit=12,pair_limit=6,triple_limit=3)
+          print('OPTIMIZER_SEC',perf_counter()-t,out['evaluated'],out['status'])
+          PY
+      - name: Интерфейс PySide6
+        run: |
+          PYTHONPATH=project python - <<'PY'
+          from PySide6.QtWidgets import QApplication
+          from PySide6.QtCore import QTimer
+          from qt_app import MillWindow
+          app=QApplication([])
+          w=MillWindow()
+          w.show()
+          app.processEvents()
+          for i in range(w.right.tabs.count()):
+              w.right.tabs.setCurrentIndex(i)
+              app.processEvents()
+              print('TAB_OK',i,w.right.tabs.tabText(i))
+          print('GUI_CONSTRUCTION_OK',w.right.tabs.count())
+          QTimer.singleShot(1000,w.close)
+          QTimer.singleShot(20000,app.quit)
+          app.exec()
+          PY
