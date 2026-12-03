@@ -11,7 +11,7 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QSize
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, QSignalBlocker, Signal, Slot
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QSplitter, QVBoxLayout, QHBoxLayout,
@@ -19,9 +19,10 @@ from PySide6.QtWidgets import (
     QComboBox, QTabWidget, QDoubleSpinBox, QSpinBox, QSlider, QLineEdit, QCheckBox,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QStyledItemDelegate, QFileDialog, QMessageBox, QMenu, QFrame, QSizePolicy,
+    QStackedWidget,
 )
 from matplotlib.figure import Figure
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 
 from model import (
     CLASSES, MATERIALS, SIEVES, default_config, throughput, simulate_wear,
@@ -29,11 +30,15 @@ from model import (
     lab_bond_from_config,
 )
 from excel_export import export_excel
+from operation_timeline import continuation_config, remove_consumed_outside_horizon, simulation_cancel_event
+from operator_export import atomic_output
 from calibration import parse_history_csv, summarize_history
+from preset_files import read_preset, validate_preset, write_preset
 from ui_data import (
     FIELDS, MODES, MEDIA_FIELDS, RELOAD_FIELDS, THROUGHPUT_FIELDS,
+    TABLE_NUMERIC_MAX, TABLE_NUMERIC_DECIMALS,
     is_valid_input, numeric, row_from_cells, default_table_row,
-    clinker_from_csv, merge_lab_parameters,
+    clinker_from_csv, merge_lab_parameters, simulation_period,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,6 +49,19 @@ PANEL = '#162a3d'
 FG = '#ebf5fc'
 MUTED = '#aec0ce'
 ACCENT = '#59c5d7'
+
+
+def _help_heading(layout, title, explanation, section='quality'):
+    label = QLabel(f'<a href="help" style="color:#ffdb66; text-decoration:none">{title} ⓘ</a>')
+    label.setTextFormat(Qt.TextFormat.RichText)
+    label.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse |
+                                  Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
+    label.setToolTip('Нажмите для пояснения')
+    def show_help(*_):
+        from production_ui import show_help_dialog
+        show_help_dialog(label.window(), title, explanation, section)
+    label.linkActivated.connect(show_help)
+    layout.addWidget(label)
 
 STYLE = """
 QMainWindow, QWidget { background:#0e1b29; color:#eaf4fb; font-size:12px; }
@@ -167,11 +185,9 @@ class CellDelegate(QStyledItemDelegate):
                 combo.addItems([str(i) for i in range(1, self.owner.chamber_count() + 1)])
             return combo
         box = QDoubleSpinBox(parent)
-        box.setDecimals(3)
-        box.setRange(0., 100000.)
+        box.setDecimals(TABLE_NUMERIC_DECIMALS)
+        box.setRange(0., TABLE_NUMERIC_MAX)
         box.setSingleStep(0.5)
-        if key == 'hour':
-            box.setMaximum(100000.)
         return box
 
     def setEditorData(self, editor, index):
@@ -192,6 +208,16 @@ class CellDelegate(QStyledItemDelegate):
             model.setData(index, show_number(editor.value()), Qt.ItemDataRole.EditRole)
 
 
+class StablePlotStack(QStackedWidget):
+    """Размер области не зависит от разрешения отображаемого PNG."""
+
+    def sizeHint(self):
+        return QSize(420, 270)
+
+    def minimumSizeHint(self):
+        return QSize(160, 115)
+
+
 class PlotPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -202,7 +228,27 @@ class PlotPanel(QWidget):
         self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         # Вместо панели Matplotlib: курсор наработки и поле времени.
         self.toolbar = None
-        layout.addWidget(self.canvas, 1)
+        self._plot_layers = StablePlotStack(self)
+        self._plot_layers.setObjectName('stable-plot-viewport')
+        self._plot_layers.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self._plot_layers.setFrameShape(QFrame.Shape.NoFrame)
+        self._plot_layers.addWidget(self.canvas)
+        self._resize_overlay = QLabel('График обновится после изменения размера',
+                                      self._plot_layers)
+        self._resize_overlay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._resize_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._resize_overlay.setStyleSheet(
+            'background:rgba(14,27,41,185); color:#d5e7f0; padding:8px;')
+        self._resize_overlay.hide()
+        self.canvas.mpl_connect('draw_event', lambda _event: self._resize_overlay.hide())
+        self._plot_placeholder = QLabel('Ожидание данных графика…', self._plot_layers)
+        self._plot_placeholder.setObjectName('plot-waiting-layer')
+        self._plot_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._plot_placeholder.setWordWrap(True)
+        self._plot_placeholder.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self._plot_placeholder.setStyleSheet('background:#162a3d; color:#a9c3d2;')
+        self._plot_layers.addWidget(self._plot_placeholder)
+        layout.addWidget(self._plot_layers, 1)
         self.time_controls = QWidget(self)
         line = QHBoxLayout(self.time_controls)
         line.setContentsMargins(4, 1, 4, 1)
@@ -227,8 +273,32 @@ class PlotPanel(QWidget):
         self._hour_max = 0.
         self._hour_started = False
         self._cursor_artists = []
+        self._cursor_backgrounds = {}
+        self.canvas.mpl_connect('draw_event', self._cache_cursor_backgrounds)
+        self.canvas.mpl_connect('resize_event', self._invalidate_cursor_backgrounds)
         self.hour_slider.valueChanged.connect(self._hour_from_slider)
         self.hour_spin.valueChanged.connect(self._hour_from_spin)
+
+    def _invalidate_cursor_backgrounds(self, _event):
+        self._cursor_backgrounds.clear()
+
+    def _cache_cursor_backgrounds(self, _event):
+        self._cursor_backgrounds = {
+            ax: self.canvas.copy_from_bbox(ax.bbox)
+            for ax in self.figure.axes
+        }
+        QTimer.singleShot(0, self._blit_hour_cursor)
+
+    def _blit_hour_cursor(self):
+        if not self.canvas.isVisible() or not self._cursor_artists:
+            return False
+        if any(ax not in self._cursor_backgrounds for ax in self.figure.axes):
+            return False
+        for ax, artist in zip(self.figure.axes, self._cursor_artists):
+            self.canvas.restore_region(self._cursor_backgrounds[ax])
+            ax.draw_artist(artist)
+            self.canvas.blit(ax.bbox)
+        return True
 
     def _hour_from_slider(self, value: int):
         hour = self._hour_max * value / 1000.
@@ -257,19 +327,26 @@ class PlotPanel(QWidget):
             self.hour_slider.setValue(round(1000*requested/hours) if hours else 0)
         self.time_controls.show()
         self.hour_readout.show()
-        self._cursor_artists = []
         self._update_hour_cursor()
 
     def _update_hour_cursor(self):
         hour = self.hour_spin.value()
-        for artist in self._cursor_artists:
-            try:
-                artist.remove()
-            except (ValueError, AttributeError):
-                pass
-        self._cursor_artists = []
         descriptions = []
-        for ax in self.figure.axes:
+        current_axes = list(self.figure.axes)
+        if len(self._cursor_artists) != len(current_axes) or any(
+                artist.axes is not ax for artist, ax in zip(self._cursor_artists, current_axes)):
+            for artist in self._cursor_artists:
+                try:
+                    artist.remove()
+                except (ValueError, AttributeError, RuntimeError, NotImplementedError):
+                    pass
+            self._cursor_artists = [ax.axvline(hour, color='#eaf5ff', lw=1.0,
+                                                alpha=.85, linestyle=':',
+                                                label='_nolegend_', zorder=6)
+                                    for ax in current_axes]
+            for artist in self._cursor_artists:
+                artist.set_animated(True)
+        for ax in current_axes:
             for line in ax.get_lines():
                 label = line.get_label()
                 if not label or label.startswith('_'):
@@ -288,13 +365,12 @@ class PlotPanel(QWidget):
                 if math.isfinite(reading):
                     descriptions.append(f'{ax.get_title() or label}: {reading:.3f}')
                 break
-            self._cursor_artists.append(ax.axvline(hour, color='#eaf5ff', lw=1.0,
-                                                   alpha=.85, linestyle=':',
-                                                   label='_nolegend_', zorder=6))
+        for artist in self._cursor_artists:
+            artist.set_xdata((hour, hour))
         preview = '  |  '.join(descriptions[:3])
         self.hour_readout.setText(f'Выбранный час: {hour:.2f}  ·  {preview}' if preview
                                   else f'Выбранный час: {hour:.2f}')
-        if self.canvas.isVisible():
+        if self.canvas.isVisible() and not self._blit_hour_cursor():
             self.canvas.draw_idle()
 
     def axis(self, ax, heading, xlabel='Наработка, ч', ylabel=''):
@@ -306,6 +382,35 @@ class PlotPanel(QWidget):
         ax.grid(True, color='#345164', alpha=.65)
         for spine in ax.spines.values():
             spine.set_color('#45697d')
+
+
+class _ReportSignals(QObject):
+    saved = Signal(str)
+    failed = Signal(str)
+
+
+class _ReportJob(QRunnable):
+    def __init__(self, cfg, path, signals, cancel_event):
+        super().__init__()
+        self.cfg = cfg
+        self.path = path
+        self.signals = signals
+        self.cancel_event = cancel_event
+
+    def run(self):
+        try:
+            run = simulate_wear(self.cfg, cancelled=self.cancel_event.is_set)
+            report = export_excel(self.cfg, run, cancel_event=self.cancel_event)
+            if self.cancel_event.is_set():
+                return
+            with atomic_output(self.path) as output:
+                output.write_bytes(report)
+        except InterruptedError:
+            return
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+        else:
+            self.signals.saved.emit(str(self.path))
 
 
 class MillWindow(QMainWindow):
@@ -320,6 +425,13 @@ class MillWindow(QMainWindow):
         self.run_data = None
         self.quality_data = None
         self.history_rows = []
+        self._report_pool = QThreadPool(self)
+        self._report_pool.setMaxThreadCount(1)
+        self._report_path = None
+        self._report_cancel_event = None
+        self._report_signals = _ReportSignals(self)
+        self._report_signals.saved.connect(self._report_saved, Qt.ConnectionType.QueuedConnection)
+        self._report_signals.failed.connect(self._report_failed, Qt.ConnectionType.QueuedConnection)
         self.inputs = {}
         self.geometry_fields = {}
         self.lab_labels = {}
@@ -335,6 +447,8 @@ class MillWindow(QMainWindow):
         self._timer.setInterval(650)
         self._timer.timeout.connect(lambda: self.calculate(quiet=True))
         self._build()
+        from database_ui import DatabaseUi
+        self.database = DatabaseUi(self)
         self.load_config(self.config_data, calculate=True)
         self._loading = False
 
@@ -343,12 +457,14 @@ class MillWindow(QMainWindow):
         self.file_menu = QMenu('Файл', self)
         self.menuBar().addMenu(self.file_menu)
         menu = self.file_menu
+        self.preset_menu = QMenu('Пресеты', self)
+        self.journal_menu = QMenu('Журналы PostgreSQL', self)
+        menu.addMenu(self.preset_menu)
+        self.preset_menu.addAction('Загрузить параметры из JSON…', self.open_json)
+        self.preset_menu.addAction('Сохранить текущие параметры в JSON…', self.save_json)
         for title, action in [
-            ('Импорт параметров JSON…', self.open_json),
             ('Импорт грансостава клинкера CSV…', self.open_clinker),
             ('Импорт протокола Бонда JSON…', self.open_lab),
-            ('Импорт журнала производства CSV…', self.open_history),
-            ('Сохранить параметры JSON…', self.save_json),
             ('Экспорт отчёта Excel…', self.save_excel),
         ]:
             menu.addAction(title, action)
@@ -454,9 +570,8 @@ class MillWindow(QMainWindow):
         self.statusBar().showMessage('Демонстрационный расчёт. Требуется калибровка по данным предприятия.')
 
     def _build_geometry(self, layout):
-        hint = QLabel('Один барабан, 1–2 камеры. Длины камер задаются отдельно, общая длина вычисляется автоматически. Внутренний Ø камеры не может превышать Ø барабана.')
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        _help_heading(layout, 'Геометрия и режим барабана',
+                      'Один барабан с одной или двумя камерами. Длины камер и их внутренние диаметры задаются отдельно; полная длина вычисляется автоматически. Внутренний диаметр камеры не может превышать диаметр барабана.', 'geometry')
         group = QGroupBox('Геометрия и режим барабана')
         form = QFormLayout(group)
         labels = [
@@ -499,7 +614,10 @@ class MillWindow(QMainWindow):
         return spin
 
     def _build_fields(self, layout, group):
-        frame = QGroupBox('Параметры режима' if group == 'Подача и клинкер' else 'Период и критерии')
+        title = 'Параметры режима' if group == 'Подача и клинкер' else 'Период и критерии'
+        _help_heading(layout, title,
+                      'Введите измеренные исходные данные и параметры расчёта. Нажмите на жёлтое название любого поля, чтобы увидеть его смысл, единицы и влияние на расчёт.', 'capacity')
+        frame = QGroupBox(title)
         form = QFormLayout(frame)
         for key, label, kind in FIELDS[group]:
             if kind == 'mode':
@@ -519,6 +637,8 @@ class MillWindow(QMainWindow):
         layout.addWidget(frame)
 
     def _build_feed(self, layout):
+        _help_heading(layout, 'Лабораторные свойства клинкера',
+                      'Wi по Бонду определяется лабораторным испытанием до работы мельницы; F80 относится к исходному клинкеру. Эти входные свойства не являются регуляторами. R0,08, R0,045 и Блейн рассчитываются моделью отдельно.', 'quality')
         info = QGroupBox('Лабораторные свойства клинкера')
         form = QFormLayout(info)
         specs = [
@@ -535,9 +655,6 @@ class MillWindow(QMainWindow):
             w.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self.lab_labels[key] = w
             form.addRow(label, w)
-        hint = QLabel('Wi лабораторный вычисляется по протоколу испытаний до работы мельницы. F80 — из грансостава входного клинкера. Не является регулятором.')
-        hint.setWordWrap(True)
-        form.addRow(hint)
         lab_btn = QPushButton('Импорт протокола Бонда JSON')
         lab_btn.clicked.connect(self.open_lab)
         form.addRow(lab_btn)
@@ -545,9 +662,8 @@ class MillWindow(QMainWindow):
 
         incoming = QGroupBox('Гранулометрический состав клинкера, %')
         incoming_layout = QVBoxLayout(incoming)
-        note = QLabel('Только импорт лабораторного грансостава: class,percent (10 классов).')
-        note.setWordWrap(True)
-        incoming_layout.addWidget(note)
+        _help_heading(incoming_layout, 'Гранулометрический состав клинкера',
+                      'Таблица содержит измеренное распределение размеров частиц исходного клинкера. Доступен импорт лабораторного CSV с колонками class,percent и десятью классами. Эти данные формируют входной грансостав модели; отсутствующие измерения следует оставить пустыми, а не заменять нулями.', 'quality')
         self.feed_table = QTableWidget(0, 2)
         self.feed_table.setHorizontalHeaderLabels(['Класс, мм', 'Массовая доля, %'])
         self._read_only_table(self.feed_table)
@@ -559,19 +675,20 @@ class MillWindow(QMainWindow):
         layout.addWidget(incoming)
 
         schedule = QGroupBox('Подача во времени Q(t)')
+        _help_heading(QVBoxLayout(schedule), 'Подача во времени Q(t)',
+                      'При отсутствии интервалов используется постоянная заданная подача. Добавьте измеренные расходы с указанием интервалов, если производительность менялась во времени.', 'capacity')
         layout.addWidget(schedule)
         self._build_editor(schedule, 'throughput_schedule',
                            'Без интервалов подача постоянна; добавьте измеренные Q, т/ч.')
 
     def _build_wear_info(self, layout):
+        _help_heading(layout, 'Калибровка коэффициента износа',
+                      'Коэффициенты износа оцениваются по производственным наблюдениям и не являются операторскими уставками. Импортируйте журнал CSV, чтобы сравнить расчёт с измеренными данными и оценить фактический расход мелющих тел.', 'wear')
         box = QGroupBox('Калибровка коэффициента износа')
         v = QVBoxLayout(box)
         self.calibration_label = QLabel('Калибровочные данные не загружены')
         self.calibration_label.setWordWrap(True)
         v.addWidget(self.calibration_label)
-        info = QLabel('Коэффициенты не являются настройками оператора. Для определения фактического расхода импортируйте журнал производства CSV.')
-        info.setWordWrap(True)
-        v.addWidget(info)
         b = QPushButton('Импорт журнала CSV')
         b.clicked.connect(self.open_history)
         v.addWidget(b)
@@ -579,9 +696,8 @@ class MillWindow(QMainWindow):
         layout.addStretch(1)
 
     def _build_sieves(self, layout):
-        info = QLabel('Выберите сита для графика помола и таблицы проб. R0,08 и R0,045 вычисляются всегда. Отверстия — в мм; допускается от 1 до 20 сит.')
-        info.setWordWrap(True)
-        layout.addWidget(info)
+        _help_heading(layout, 'Набор лабораторных сит',
+                      'Выберите сита для графика помола и таблицы проб. R0,08 и R0,045 вычисляются всегда. Размер отверстий задаётся в миллиметрах; можно выбрать от 1 до 20 сит.', 'quality')
         box = QGroupBox('Набор лабораторных сит')
         self.sieves_grid = QGridLayout(box)
         layout.addWidget(box)
@@ -626,9 +742,15 @@ class MillWindow(QMainWindow):
 
     def _build_editor(self, parent, kind, hint):
         layout = QVBoxLayout(parent) if parent.layout() is None else parent.layout()
-        title = QLabel(hint)
-        title.setWordWrap(True)
-        layout.addWidget(title)
+        heading = {'media': 'Состав загрузки по камерам',
+                   'manual_reloads': 'План догрузок',
+                   'throughput_schedule': 'Интервалы подачи'}.get(kind, 'Параметры таблицы')
+        _help_heading(layout, heading, hint,
+                      'wear' if kind in ('media', 'manual_reloads') else 'capacity')
+        if kind == 'media':
+            self.media_preset_button = QPushButton('Установить загрузку из базы…')
+            self.media_preset_button.clicked.connect(lambda: self.database.open_component('media'))
+            layout.addWidget(self.media_preset_button, alignment=Qt.AlignmentFlag.AlignLeft)
         buttons = QHBoxLayout()
         b = QPushButton('Добавить строку')
         b.clicked.connect(lambda: self.add_row(kind))
@@ -669,9 +791,9 @@ class MillWindow(QMainWindow):
             table.setRowCount(len(rows))
             for i, data in enumerate(rows):
                 for col, (key, _) in enumerate(self.fields[kind]):
-                    table.setItem(i, col, QTableWidgetItem(show_number(data.get(key, ''))))
+                    table.setItem(i, col, QTableWidgetItem(str(data.get(key, ''))))
 
-    def _table_rows(self, kind):
+    def _table_rows(self, kind, *, exclude_chambers=()):
         table = self.tables[kind]
         rows = []
         for index in range(table.rowCount()):
@@ -679,12 +801,14 @@ class MillWindow(QMainWindow):
             for j, (key, label) in enumerate(self.fields[kind]):
                 item = table.item(index, j)
                 values[key] = item.text() if item else ''
+            if exclude_chambers and int(numeric(values['chamber'], 'Камера')) in exclude_chambers:
+                continue
             rows.append(row_from_cells(kind, values))
         return rows
 
     def add_row(self, kind):
         try:
-            cfg = self.collect_config()
+            cfg = self.collect_standalone_config()
             row = default_table_row(kind, cfg)
             trial = deepcopy(cfg)
             trial[kind].append(row)
@@ -776,9 +900,22 @@ class MillWindow(QMainWindow):
         layout.addLayout(cards)
         self.overview_plot = PlotPanel()
         layout.addWidget(self.overview_plot, 1)
+        self.derived_metrics = {}
+        for i, (key, name) in enumerate((('f80_um', 'F80 клинкера, мкм'), ('p80_um', 'P80 продукта, мкм'), ('operating_wi', 'Wi эксплуатационный, кВт·ч/т'))):
+            box = QGroupBox(name)
+            row = QVBoxLayout(box)
+            label = QLabel('—')
+            font = QFont()
+            font.setBold(True)
+            font.setPointSize(15)
+            label.setFont(font)
+            label.setStyleSheet('color:#79d5e5')
+            row.addWidget(label)
+            cards.addWidget(box, 2, i)
+            self.derived_metrics[key] = label
         self.derived_label = QLabel('F80: —   ·   P80: —   ·   Wi эксплуатации: —')
         self.derived_label.setWordWrap(True)
-        layout.addWidget(self.derived_label)
+        self.derived_label.hide()
         info = QLabel('Средний Ø — диаметр МЕЛЮЩИХ ТЕЛ, а не камеры. Внутренний диаметр камеры остаётся постоянным. Фактический выпуск зависит от состояния загрузки, материала и перегородки.')
         info.setWordWrap(True)
         layout.addWidget(info)
@@ -807,7 +944,7 @@ class MillWindow(QMainWindow):
                     diaphragm_m=diaphragm, chambers=chambers,
                     rpm=v('rpm'), power_kw=v('power_kw'))
 
-    def collect_config(self):
+    def collect_config(self, *, check_schedule_horizon=True):
         cfg = deepcopy(self.config_data)
         cfg['mills'] = [self._collect_mill()]
         for key, widget in self.inputs.items():
@@ -815,6 +952,14 @@ class MillWindow(QMainWindow):
         cfg['sieves_mm'] = sorted((d for d, chk in self.sieve_checks.items() if chk.isChecked()), reverse=True)
         for kind in self.tables:
             cfg[kind] = self._table_rows(kind)
+        is_valid_input(cfg, check_schedule_horizon=check_schedule_horizon)
+        return cfg
+
+    def collect_standalone_config(self):
+        cfg = self.collect_config(check_schedule_horizon=False)
+        if self._sim_segments and self._segment_continue.isChecked():
+            state = self._sim_segments[-1]['result']['final_state']
+            remove_consumed_outside_horizon(cfg, state)
         is_valid_input(cfg)
         return cfg
 
@@ -1008,15 +1153,66 @@ class MillWindow(QMainWindow):
         return QFileDialog.getOpenFileName(parent, caption, str(Path.home()), pattern)[0]
 
     def open_json(self):
-        path = self._choose_open(self, 'Импорт JSON конфигурации', 'JSON (*.json)')
+        path = self._choose_open(self, 'Загрузка пресета из JSON', 'JSON (*.json)')
         if not path:
             return
         try:
-            cfg = json.loads(Path(path).read_text(encoding='utf-8-sig'))
-            self.load_config(cfg, calculate=True)
-            self.statusBar().showMessage(f'Импорт параметров: {Path(path).name}')
+            self.apply_preset(read_preset(Path(path)), Path(path).name)
         except Exception as exc:
             self._error(str(exc))
+
+    def apply_preset(self, config, name=''):
+        validate_preset(config)
+        config = deepcopy(config)
+        probe = QDoubleSpinBox()
+
+        def editor_value(spin, value):
+            probe.setDecimals(spin.decimals())
+            probe.setRange(spin.minimum(), spin.maximum())
+            probe.setValue(float(value))
+            return probe.value()
+
+        for key, widget in self.inputs.items():
+            if isinstance(widget, QDoubleSpinBox) and key != 'horizon_h':
+                config[key] = editor_value(widget, config.get(key, 0.))
+        config['feed_fraction'] = [editor_value(spin, value)
+                                   for spin, value in zip(self.feed_spins, config['feed_fraction'])]
+        if not 99 <= sum(config['feed_fraction']) <= 101:
+            raise ValueError('После округления долей в полях сумма грансостава выходит за 99–101%.')
+        mill = config['mills'][0]
+        diameter = mill['diameter_m']
+        for key in ('diameter_m', 'diaphragm_m', 'rpm', 'power_kw'):
+            mill[key] = editor_value(self.geometry_fields[key], mill[key])
+        for number, chamber in enumerate(mill['chambers'], 1):
+            chamber['length_m'] = editor_value(self.geometry_fields[f'ch{number}'], chamber['length_m'])
+            chamber['diameter_m'] = editor_value(self.geometry_fields[f'ch{number}d'], chamber.get('diameter_m', diameter))
+        mill['length_m'] = sum(chamber['length_m'] for chamber in mill['chambers']) + (
+            len(mill['chambers']) - 1) * mill['diaphragm_m']
+        days, hours = simulation_period(config)
+        config['horizon_h'] = days * hours
+        for key in ('media', 'manual_reloads'):
+            for row in config.get(key, []):
+                row.setdefault('aspect', 1.)
+        is_valid_input(config)
+        self._loading = True
+        try:
+            self.load_config(config, calculate=False)
+        finally:
+            self._loading = False
+        outcome = f'Загружен пресет «{name}»' if name else 'Пресет загружен'
+        self._profile_explicit_mill = config['mills'][0]['name']
+        if (self._sim_segments and self._segment_continue.isChecked()
+                and self._sim_segments[-1]['snapshot']['mills'][0]['name'] == config['mills'][0]['name']):
+            last = self._sim_segments[-1]
+            try:
+                current = self.collect_config(check_schedule_horizon=False)
+                continuation_config(current, last['result'], last['snapshot'])
+            except ValueError:
+                with QSignalBlocker(self._segment_continue):
+                    self._segment_continue.setChecked(False)
+                outcome += ' · Первая запись откроет новую серию'
+        self.schedule()
+        self.statusBar().showMessage(outcome, 8000)
 
     def open_lab(self):
         path = self._choose_open(self, 'Импорт лабораторного протокола Бонда', 'JSON (*.json)')
@@ -1048,16 +1244,16 @@ class MillWindow(QMainWindow):
             return
         try:
             rows = parse_history_csv(Path(path).read_bytes())
+            data = summarize_history(rows)
             self.history_rows = rows
             cols = ['period','production_t','start_media_t','reload_t',
                     'end_media_t','removed_media_t','gmcr_g_t']
             self._populate_result(self.history_table, rows, cols)
-            data = summarize_history(rows)
             self.history_note.setText(
                 f"Периодов: {data['periods']} · Износ: {data['wear_t']:.3f} т · "
                 f"Фактический расход: {data['gmcr_g_t']:.2f} г/т"
             )
-            self.right.setCurrentIndex(5)
+            self.database.record_production(self.geometry_fields['name'].text(), Path(path).name, rows)
             answer = QMessageBox.question(
                 self, 'Калибровка',
                 f"Использовать средний расход {data['gmcr_g_t']:.2f} г/т как базовый коэффициент?\n"
@@ -1073,30 +1269,59 @@ class MillWindow(QMainWindow):
         except Exception as exc:
             self._error(str(exc))
 
+    def preset_destination(self):
+        dialog = QFileDialog(self, 'Сохранить пресет JSON', str(Path.home() / 'mill_config.json'), 'JSON (*.json)')
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setDefaultSuffix('json')
+        if dialog.exec():
+            path = Path(dialog.selectedFiles()[0])
+            if path.suffix.lower() != '.json':
+                raise ValueError('Укажите расширение .json.')
+            self.check_export_path(path)
+            return path
+        return None
+
     def save_json(self):
         try:
-            cfg = self.collect_config()
-            path = QFileDialog.getSaveFileName(self, 'Сохранить параметры',
-                                               str(ROOT/'mill_config.json'), 'JSON (*.json)')[0]
-            if path:
-                Path(path).write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding='utf-8')
-                self.statusBar().showMessage(f'Сохранено: {path}')
+            cfg = self.collect_standalone_config()
+            path = self.preset_destination()
+            if path is not None:
+                write_preset(path, cfg)
+                self.statusBar().showMessage(f'Пресет сохранён в {path}', 8000)
         except Exception as exc:
             self._error(str(exc))
 
     def save_excel(self):
+        if self._report_pool.activeThreadCount():
+            self.statusBar().showMessage('Формирование предыдущего отчёта ещё продолжается')
+            return
         try:
-            cfg = self.collect_config()
-            run = simulate_wear(cfg)  # исключаем устаревший расчёт после редактирования
-            report = export_excel(cfg, run)
+            cfg = self.collect_standalone_config()
             path = QFileDialog.getSaveFileName(self, 'Экспорт Excel',
-                                               str(ROOT/'cement_wear_report.xlsx'),
+                                               str(Path.home() / 'cement_wear_report.xlsx'),
                                                'Excel (*.xlsx)')[0]
             if path:
-                Path(path).write_bytes(report)
-                self.statusBar().showMessage(f'Отчёт Excel сохранён: {path}')
+                self._report_path = Path(path).resolve()
+                self._report_cancel_event = simulation_cancel_event()
+                self._report_pool.start(_ReportJob(cfg, self._report_path, self._report_signals,
+                                                  self._report_cancel_event))
+                self.statusBar().showMessage('Формируется отчёт Excel…')
         except Exception as exc:
             self._error(str(exc))
+
+    def check_export_path(self, path):
+        if self._report_pool.activeThreadCount() and path.resolve() == self._report_path:
+            raise ValueError('По этому пути уже формируется полный отчёт Excel')
+
+    @Slot(str)
+    def _report_saved(self, path):
+        if not getattr(self, '_shutting_down', False):
+            self.statusBar().showMessage(f'Отчёт Excel сохранён: {path}')
+
+    @Slot(str)
+    def _report_failed(self, error):
+        if not getattr(self, '_shutting_down', False):
+            self._error(error)
 
     def reset(self):
         answer = QMessageBox.question(self, 'Сброс параметров',
@@ -1106,7 +1331,10 @@ class MillWindow(QMainWindow):
 
     def _error(self, text):
         self.statusBar().showMessage(text)
-        QMessageBox.warning(self, 'Цементная мельница', text)
+        dialog = QMessageBox(QMessageBox.Icon.Warning, 'Цементная мельница', text,
+                             QMessageBox.StandardButton.Ok, self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.exec()
 
 
 from production_ui import install as install_production_ui
@@ -1129,8 +1357,6 @@ from operator_workflow_ui import install as install_operator_workflow_ui
 install_operator_workflow_ui(MillWindow)
 from live_multicore_ui import install as install_live_multicore_ui
 install_live_multicore_ui(MillWindow)
-from steady_plot_ui import install as install_steady_plot_ui
-install_steady_plot_ui(MillWindow, PlotPanel)
 from current_results_ui import install as install_current_results
 install_current_results(MillWindow, PlotPanel)
 

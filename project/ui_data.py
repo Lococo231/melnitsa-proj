@@ -42,13 +42,32 @@ RELOAD_FIELDS = [
 ]
 THROUGHPUT_FIELDS = [('hour','Начало, ч'), ('tph','Подача, т/ч')]
 NUMERIC_KEYS = {'hour','tph','diameter_mm','initial_t','tons','aspect'}
+TABLE_NUMERIC_MAX = 100_000.
+TABLE_NUMERIC_DECIMALS = 3
+SIMULATION_DAYS = (1, 365)
+SIMULATION_HOURS = (.5, 24.)
+SIMULATION_HOURS_DECIMALS = 1
 
 
-def is_valid_input(config: dict) -> bool:
+def is_valid_input(config: dict, *, check_schedule_horizon: bool = True) -> bool:
     if not isinstance(config, dict):
         raise ValueError('Ожидается JSON-объект параметров мельницы')
-    validate(config)
+    validate(config, check_schedule_horizon=check_schedule_horizon)
     return True
+
+
+def simulation_period(config):
+    days = int(config.get('simulation_days', 5))
+    hours = float(config.get('simulation_hours_per_day', 8.))
+    if not math.isfinite(hours):
+        raise ValueError('Часы работы в день должны быть конечным числом.')
+    hours = max(SIMULATION_HOURS[0], min(SIMULATION_HOURS[1], round(hours, SIMULATION_HOURS_DECIMALS)))
+    if 'simulation_days' not in config:
+        # Старые JSON задавали горизонт только через часы событий.
+        events = config.get('manual_reloads', []) + config.get('throughput_schedule', [])
+        if events:
+            days = max(days, math.ceil(max(float(event['hour']) for event in events) / hours))
+    return max(SIMULATION_DAYS[0], min(SIMULATION_DAYS[1], days)), hours
 
 
 def numeric(value, label='число') -> float:

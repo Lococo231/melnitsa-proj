@@ -61,17 +61,14 @@ SLIDER_RANGES = {
 }
 
 
-def show_help_dialog(parent, title: str, message: str):
+def show_help_dialog(parent, title: str, message: str, section=None):
     """Обычное диалоговое окно, а не системное уведомление со звуком."""
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     dialog.resize(680, 550)
     layout = QVBoxLayout(dialog)
-    from html import escape
-    from PySide6.QtWidgets import QTextBrowser
-    from spatial_model import FORMULAS
-    label = QTextBrowser()
-    label.setHtml('<h2 style="color:#e3b54b">'+escape(title)+'</h2><p>'+escape(message).replace('\n','<br>')+'</p><hr>'+FORMULAS)
+    from formula_view import FormulaPanel
+    label = FormulaPanel(title=title, description=message, section=section)
     layout.addWidget(label)
     buttons = QHBoxLayout()
     buttons.addStretch(1)
@@ -90,10 +87,12 @@ def _attach_help(form, widget, key):
     hint = HELP.get(key, f'{original}: параметр технологической модели.')
     label.setText(f'<a style="color:#ffdb66; text-decoration:none" href="help">{original} ⓘ</a>')
     label.setTextFormat(Qt.TextFormat.RichText)
-    label.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
+    label.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse
+                                  | Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
     label.setToolTip('Нажмите для пояснения')
+    from formula_view import FIELD_SECTIONS
     label.linkActivated.connect(lambda _=None, title=original, message=hint:
-                                show_help_dialog(widget.window(), title, message))
+                                show_help_dialog(widget.window(), title, message, FIELD_SECTIONS.get(key)))
 
 
 def _attach_slider(form, spin, key):
@@ -392,8 +391,8 @@ def install(MillWindow):
         self.right.addTab(start_page, 'Начальная загрузка')
         self.right.tabs.currentChanged.connect(lambda _index: self._render_active())
 
-    def collect(self):
-        cfg = collect_orig(self)
+    def collect(self, **kwargs):
+        cfg = collect_orig(self, **kwargs)
         cfg['cement_profile'] = self.cement_profile.currentText()
         cfg['target_product_tph'] = self.target_product.value()
         return cfg
@@ -419,22 +418,34 @@ def install(MillWindow):
                   quality['r0045']]
         for label, value in zip(self.metrics, values):
             label.setText(_fmt(value, 2))
-        checks = assessments(cfg, quality, end['Производительность, т/ч'])
+        cement = quality.get('cement_state')
+        transitioning = bool(cement and cement['remaining_h'])
+        grade_config = {**cfg, 'cement_profile': cement['profile']} if cement else cfg
+        checks = assessments(grade_config, quality, end['Производительность, т/ч'],
+                             evaluate_grade=not transitioning)
         by_key = {r['key']: r for r in checks}
         _status_style(self.metrics[3], by_key.get('r008', {'ok':True})['ok'])
         _status_style(self.metrics[4], by_key.get('blaine_proxy', {'ok':True})['ok'])
         _status_style(self.metric_r0045, by_key.get('r0045', {'ok':True})['ok'])
-        for r in checks:
-            if r['key'] == 'throughput':
-                continue
         passed = all(r['ok'] for r in checks)
-        self.quality_status.setText(('✓ Все заданные цели соблюдены' if passed
-                                   else '✕ Выход за заданные технологические цели')
-                                   + '\n' + ' · '.join(f"{r['label']}: {_fmt(r['value'],2)} "
-                                            + ('✓' if r['ok'] else '✕') for r in checks))
+        check_values = [
+            f"{r['label']}: {_fmt(r['value'], 2)} " + ('✓' if r['ok'] else '✕')
+            if quality['quality_available'] or r['key'] == 'throughput'
+            else f"{r['label']}: —"
+            for r in checks
+        ]
+        if transitioning:
+            title = 'Переход между марками. Проверяется минимальный выпуск.'
+        else:
+            title = '✓ Заданные цели соблюдены' if passed else '✕ Выход за технологические цели'
+        self.quality_status.setText(title + '\n' + ' · '.join(check_values))
         self.quality_status.setText(self.quality_status.text()+f"\nЗаданная подача: {quality['requested_product_tph']:.2f} т/ч; расчётный выпуск: {quality['product_tph']:.2f} т/ч; засорение: {100*quality['clog_fraction']:.1f}%; запас материала: {quality['material_hold_t']:.2f} т."+('' if quality['quality_available'] else '\nНет выпуска: показатели качества не определены.'))
         self.quality_status.setStyleSheet('color:#88e4c7' if passed else 'color:#ff7878')
         op_wi = quality.get('operating_wi_kwh_t')
+        self.derived_metrics['f80_um'].setText(f"{quality['f80_um']:.0f}")
+        self.derived_metrics['p80_um'].setText(
+            f"{quality['p80_um']:.0f}" if quality['quality_available'] else '—')
+        self.derived_metrics['operating_wi'].setText(f'{op_wi:.2f}' if op_wi is not None else '—')
         self.derived_label.setText(
             f"F80 допущения: {quality['f80_um']:.0f} мкм · "
             f"P80 расчёт: {quality['p80_um']:.0f} мкм · "

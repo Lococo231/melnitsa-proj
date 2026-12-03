@@ -192,9 +192,7 @@ def install(MillWindow):
             # _draw_fractions delegates to the timeline-aware and multicore
             # implementation when the current timeline is available.
             if getattr(window, "_sim_dirty", False) and not window._loading:
-                timer = getattr(window, "_sim_timer", None)
-                if timer is not None and not timer.isActive():
-                    request_simulation_refresh(window)
+                request_simulation_refresh(window)
             window._draw_fractions()
 
     def build(window):

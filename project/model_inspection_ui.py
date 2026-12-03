@@ -171,9 +171,9 @@ def show_diagrams(window):
                 msg+="Независимая диаграмма с подтверждённой той же мельницей и маркой отсутствует.\n"
             msg+="Применить только два коэффициента к текущим настройкам?"
             if QMessageBox.question(d,'Условная калибровка',msg)==QMessageBox.StandardButton.Yes:
-                current=window.collect_config()
-                current.update({k:result[k] for k in ('selection_rate_h','fines_attrition_rate_h')})
-                window.load_config(current,calculate=True);d.accept()
+                window.config_data.update({k:result[k] for k in ('selection_rate_h','fines_attrition_rate_h')})
+                window.schedule()
+                d.accept()
             else:draw()
         except Exception as exc:QMessageBox.warning(d,'Калибровка',str(exc));draw()
     fit_button.clicked.connect(fit);timer.timeout.connect(poll)
@@ -195,7 +195,7 @@ def show_parameters(window):
     d,l=_dialog(window,'Коэффициенты пространственной модели')
     l.addWidget(QLabel('Предварительные параметры. Требуют заводской калибровки.'))
     f=QFormLayout(); l.addLayout(f); fields={}
-    try: cfg=window.collect_config()
+    try: cfg=window.collect_config(check_schedule_horizon=False)
     except Exception as exc:
         QMessageBox.warning(window,'Коэффициенты',str(exc));return
     for key,name,default,lo,hi in specs:
@@ -204,7 +204,8 @@ def show_parameters(window):
     buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
     buttons.accepted.connect(d.accept);buttons.rejected.connect(d.reject);l.addWidget(buttons)
     if d.exec():
-        cfg.update({k:v.value() for k,v in fields.items()});window.load_config(cfg,calculate=True)
+        window.config_data.update({k:v.value() for k,v in fields.items()})
+        window.schedule()
 
 
 def install_menu(window):
@@ -254,7 +255,7 @@ def show_forecast(window):
 def show_inverse(window):
     from PySide6.QtWidgets import QLineEdit
     from inverse_charge import estimate_charge
-    try:cfg=window.collect_config()
+    try:cfg=window.collect_config(check_schedule_horizon=False)
     except Exception as exc:
         QMessageBox.warning(window,'Обратная задача',str(exc));return
     d,l=_dialog(window,'Оценка состава по фактическим остаткам')

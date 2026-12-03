@@ -26,6 +26,15 @@ HI = [80.0,40.0,20.0,10.0,5.0,2.5,1.25,0.63,0.08,0.045]
 MID = [60.,28.,14.,7.,3.5,1.8,0.9,0.24,0.06,0.02]
 SIEVES = [40.,20.,10.,5.,2.5,1.25,0.63,0.08,0.045]
 FEED_PRESET = [0,8.37,21.99,29.08,18.32,14.15,5.48,1.70,0.50,0.45]
+DEFAULT_CEMENT_TRANSITION_H = 24.
+MAX_CEMENT_TRANSITION_H = 100_000.
+
+
+def cement_transition_hours(cfg: dict) -> float:
+    value = cfg.get('cement_transition_h', DEFAULT_CEMENT_TRANSITION_H)
+    if type(value) not in (int, float) or not 0 <= value <= MAX_CEMENT_TRANSITION_H:
+        raise ValueError(f'Время смены марки должно быть числом от 0 до {MAX_CEMENT_TRANSITION_H:g} ч')
+    return float(value)
 
 
 def media_row(drum: int, chamber: int, size_mm: float, tons: float,
@@ -69,10 +78,13 @@ def canonical_hour(hour: float) -> float:
     return round(float(hour), 9)
 
 
-def validate(cfg: dict) -> None:
+def validate(cfg: dict, *, check_schedule_horizon: bool = True) -> None:
+    cement_transition_hours(cfg)
     if len(cfg.get("mills",[])) != 1:
         raise ValueError("В модели предусмотрен один барабан с одной или двумя камерами")
     for d, mill in enumerate(cfg["mills"], 1):
+        if not isinstance(mill.get("name", ""), str):
+            raise ValueError("Название мельницы должно быть текстом")
         if not 1 <= mill["diameter_m"] <= 10 or not 1 <= mill["length_m"] <= 50:
             raise ValueError(f"Барабан {d}: проверьте диаметр и длину")
         if not 0 < mill["rpm"] <= 40 or not 0 <= mill["power_kw"] <= 30000:
@@ -104,7 +116,7 @@ def validate(cfg: dict) -> None:
         hour = float(rr.get("hour", 0.))
         if not math.isfinite(hour) or hour < 0:
             raise ValueError("Час догрузки должен быть конечным и неотрицательным")
-        if int(rr["drum"])!=1 or int(rr["chamber"])>len(cfg["mills"][0]["chambers"]) or int(rr["chamber"])<1:
+        if int(rr.get("drum", 1))!=1 or int(rr["chamber"])>len(cfg["mills"][0]["chambers"]) or int(rr["chamber"])<1:
             raise ValueError("Догрузка должна относиться к существующей камере одного барабана")
         if rr["tons"]<=0 or rr["diameter_mm"]<=0 or rr["type"] not in ("Шары","Цильпебс") or rr["material"] not in MATERIALS:
             raise ValueError("Неверная масса, диаметр, тип или материал догрузки")
@@ -114,7 +126,8 @@ def validate(cfg: dict) -> None:
         raise ValueError("Возврат сепаратора и запас материала должны быть корректными")
     if len(cfg["feed_fraction"]) != 10 or sum(cfg["feed_fraction"]) <= 0 or any(x<0 for x in cfg["feed_fraction"]):
         raise ValueError("Некорректный гранулометрический состав входного материала")
-    if cfg["wear_g_t"] < 0 or cfg["abrasion_factor"] <= 0 or not -1 <= cfg["delta"] <= 3:
+    if (not math.isfinite(cfg["wear_g_t"]) or cfg["wear_g_t"] < 0
+            or cfg["abrasion_factor"] <= 0 or not -1 <= cfg["delta"] <= 3):
         raise ValueError("Некорректные коэффициенты износа")
     if cfg["retention_mm"] < 0:
         raise ValueError("Диаметр выбраковки должен быть ≥ 0")
@@ -132,7 +145,7 @@ def validate(cfg: dict) -> None:
         if not isinstance(row,dict):raise ValueError('График подачи: неверная строка')
         t,q=row.get('hour'),row.get('tph')
         if (isinstance(t,bool) or not isinstance(t,(int,float)) or not math.isfinite(t)
-                or t<0 or t>cfg['horizon_h']):
+                or t < 0 or (check_schedule_horizon and t > cfg['horizon_h'])):
             raise ValueError('Час изменения подачи должен попадать в период прогноза')
         if t in times:raise ValueError('Часы изменений подачи не должны повторяться')
         times.add(t)
@@ -390,7 +403,7 @@ def advance_wear(cfg, cohorts, ref_w, start, end):
     return wear,produced
 
 
-def simulate_wear(cfg:dict, *, initial_state=None) -> dict:
+def simulate_wear(cfg:dict, *, initial_state=None, cancelled=None) -> dict:
     validate(cfg)
     cfg=deepcopy(cfg)
     cfg.pop('_material_state',None)
@@ -425,11 +438,13 @@ def simulate_wear(cfg:dict, *, initial_state=None) -> dict:
     times=sorted(grid)
     production_sum=0. if initial_state is None else float(initial_state['production_t'])
     for index,t0 in enumerate(times):
+        if cancelled is not None and cancelled():
+            raise InterruptedError('Расчёт износа отменён')
         # Добавленные тела — новая партия с НАЧАЛЬНЫМ диаметром
         while scheduled_index<len(scheduled) and canonical_hour(scheduled[scheduled_index].get("hour",0))<=t0:
             rr=scheduled[scheduled_index];scheduled_index+=1
             if rr.get("tons",0)<=0:continue
-            row=media_row(int(rr["drum"]),int(rr["chamber"]),float(rr["diameter_mm"]),float(rr["tons"]),rr["type"],rr["material"],float(rr.get("aspect",1)))
+            row=media_row(int(rr.get("drum", 1)),int(rr["chamber"]),float(rr["diameter_mm"]),float(rr["tons"]),rr["type"],rr["material"],float(rr.get("aspect",1)))
             number = piece_count(row, row['initial_t'])
             if number == 0:
                 continue

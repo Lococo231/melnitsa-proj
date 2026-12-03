@@ -4,3 +4,6 @@ XlsxWriter>=3.1,<4
 
 numpy>=1.26,<3
 openpyxl>=3.1,<4
+defusedxml>=0.7,<1
+xlrd>=2.0.2,<3
+psycopg[binary]>=3.3.9,<4

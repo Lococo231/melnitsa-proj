@@ -6,25 +6,32 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import math
 
-from PySide6.QtCore import Qt, QSignalBlocker
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QSignalBlocker, QTimer
 from PySide6.QtWidgets import (
     QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout,
-    QLabel, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
+    QLabel, QPushButton, QScrollArea, QSpinBox, QSplitter, QToolButton,
     QTableWidget, QTabWidget, QVBoxLayout, QWidget,
 )
-from matplotlib.lines import Line2D
 
 from model import MATERIALS, mass_kg, piece_count
 from production_planning import PROFILES
-from operation_timeline import (PARAMETERS, METRICS, simulate_operation_timeline,
-                                operation_day)
+from operation_timeline import PARAMETERS, _validate_events, operation_day
 from production_ui import show_help_dialog
-import workflow_ui
 
 COLORS = ['#66cbe1','#e9ad73','#95d6ad','#d4a4ef','#e5d46f',
           '#9bbbef','#e2a2b8','#8de0d6','#a5cad9']
+
+
+class _PaneOverlay(QObject):
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Resize:
+            QTimer.singleShot(0, self.window._position_pane_buttons)
+        return False
 
 
 def _format_x(value):
@@ -39,71 +46,6 @@ def _fill(window, table: QTableWidget, rows: list[dict], empty_text='Измен�
     else:
         window._populate_result(table, [{'Состояние':empty_text}], ['Состояние'])
     table.resizeColumnsToContents()
-
-
-def _timeline_sim_plot(window, result: dict) -> None:
-    """Показываем ограничения, состояние цемента и вес во время операций."""
-    panel = window.sim_plot
-    fig = panel.figure
-    fig.clear()
-    axes = fig.subplots(4, 1, sharex=True)
-    baseline = result['baseline']
-    optimized = result.get('optimized')
-    if not baseline:
-        return
-    rowspec = [ ('r008', 'R0,08', '%'), ('r0045', 'R0,045', '%'),
-                ('blaine_proxy', 'Блейн (расчётный)', 'см²/г'),
-                ('media_mass_t', 'Масса мелющих тел', 'т')]
-    times = [row['hour'] for row in baseline]
-    for i, (key, title, unit) in enumerate(rowspec):
-        ax = axes[i]
-        panel.axis(ax, title, ylabel=unit)
-        y = [row[key] for row in baseline]
-        ax.plot(times, y, color=COLORS[1], linewidth=2, label='Без доп. коррекции')
-        if optimized:
-            ax.plot([row['hour'] for row in optimized],
-                    [row[key] for row in optimized], color=COLORS[0], lw=1.9,
-                    label='С доп. коррекцией')
-        if i < 3:
-            # У разных марок цемента разные пределы: границы зависят от часа.
-            lo = [row.get(key+'_minimum') for row in baseline]
-            hi = [row.get(key+'_maximum') for row in baseline]
-            lo_line = [float('nan') if v is None else v for v in lo]
-            hi_line = [float('nan') if v is None else v for v in hi]
-            ax.step(times,lo_line,where='post',color='#ef737a',ls='--',lw=1.2,label='Минимум')
-            ax.step(times,hi_line,where='post',color='#ef737a',ls='--',lw=1.2,label='Максимум')
-            violations = [row for row in baseline if not row['ok'] and
-                          ((row.get(key+'_minimum') is not None and row[key]<row[key+'_minimum']) or
-                           (row.get(key+'_maximum') is not None and row[key]>row[key+'_maximum']))]
-            if violations:
-                ax.scatter([row['hour'] for row in violations],
-                           [row[key] for row in violations], s=17, color='#ff6175',zorder=5)
-            envelope = y + [v for v in lo_line+hi_line if math.isfinite(v)]
-        else:
-            envelope = y
-        if result.get('action'):
-            ax.axvline(result['action']['hour'],color='#d4a4ef',ls=':',lw=1.4,label='_nolegend_')
-        # Не заполняем весь экран пустым пространством, но не обрезаем границы.
-        if envelope:
-            ymin,ymax=min(envelope),max(envelope)
-            padding=max((ymax-ymin)*.15, 0.09 if i<2 else (8 if i==2 else .04))
-            ax.set_ylim(ymin-padding,ymax+padding)
-        ax.set_xlim(0,max(times[-1],.01))
-        ax.ticklabel_format(axis='y',useOffset=False)
-        for event in result.get('cement_changes',[]):
-            if event.get('Показатель / сито')=='R0,08':
-                ax.axvline(event['Час наработки'],color='#9a90f7',ls=':',lw=.8,alpha=.7)
-    # Легенда одна, над графиками, поэтому линии не перекрываются текстом.
-    fig.legend(handles=[
-        Line2D([0],[0],color=COLORS[1],lw=2,label='С запланированными изменениями'),
-        Line2D([0],[0],color=COLORS[0],lw=2,label='После доп. коррекции'),
-        Line2D([0],[0],color='#ef737a',lw=1.5,ls='--',label='Целевые границы'),
-        Line2D([0],[0],color='#9a90f7',lw=1.2,ls=':',label='Смена цемента'),
-    ],loc='upper center',bbox_to_anchor=(.52,.996),ncol=4,
-    fontsize=7,frameon=False,labelcolor='#ebf5fc')
-    axes[-1].set_xlabel('Наработка, ч',color='#aec0ce')
-    fig.subplots_adjust(hspace=.76,left=.11,right=.97,top=.93,bottom=.07)
-    panel.set_time_range(result['hours'])
 
 
 def _timeline_history_plot(window, result: dict) -> None:
@@ -222,45 +164,12 @@ def _dynamic_forecast_plot(window, result: dict) -> None:
     _fill(window,window.forecast_table,table)
 
 
-def _render_timeline_status(window, result: dict) -> None:
-    bad = result.get('first_bad')
-    text=(f"Работа {result['days']} дней × {result['hours_per_day']:g} ч = "
-          f"{result['hours']:g} ч наработки.\n")
-    if bad:
-        text += (f"Первое отклонение: {operation_day(bad['hour'],result['hours_per_day'])}, "
-                 + ', '.join(bad['violations']) + '.\n')
-    text += result['status']
-    action = result.get('action')
-    if action:
-        verb='Догрузить' if action['direction']=='add' else 'Выгрузить'
-        text += (f"\n{verb} {action['pieces']} шт ({action['tons']:.5g} т) "
-                 f"на часу {action['hour']:g}, кам. {action['target']['chamber']}, "
-                 f"Ø{action['target']['diameter_mm']:g} мм; "
-                 f"расчётное удержание до {action['valid_to']:g} ч.")
-    text += ('\nПлановые изменения учтены на всём периоде. Блейн расчётный; '
-             'производительность при изменении загрузки не прогнозируется физически. '
-             'Изменение диаметра барабана — сценарий реконструкции, не регулятор на работающей мельнице.')
-    window.sim_status.setText(text)
-    window.sim_status.setStyleSheet('color:#ff8585' if bad and not action else 'color:#8ddfc5')
-    window.sim_apply.setEnabled(bool(action and action['direction']=='add'))
-    if action:
-        target = action['target']
-        data=[{'Операция':'Догрузка' if action['direction']=='add' else 'Выгрузка',
-               'Час':action['hour'],'День / час':operation_day(action['hour'],result['hours_per_day']),
-               'Камера':target['chamber'],'Ø, мм':target['diameter_mm'],
-               'Количество, шт':action['pieces'],'Масса, т':action['tons'],
-               'В норме после, ч':action['valid_hours']}]
-    else:
-        data=[{'Состояние':'Коррекция не требуется' if not bad else 'Подходящей одиночной коррекции нет'}]
-    _fill(window,window.sim_table,data)
-
-
 def _join_horizontal(parent, label, widget):
-    h=QHBoxLayout()
-    h.addWidget(QLabel(label))
-    h.addWidget(widget,1)
-    parent.addLayout(h)
-    return h
+    row = QHBoxLayout()
+    row.addWidget(QLabel(label))
+    row.addWidget(widget, 1)
+    parent.addLayout(row)
+    return row
 
 
 def install(MillWindow):
@@ -273,27 +182,37 @@ def install(MillWindow):
     old_render=MillWindow._render_active
     old_schedule=MillWindow.schedule
 
-    # SimJob и список сценариев используют глобальное имя при запуске функции.
-    # Таким образом не переписываем жизненный цикл QThreadPool и сигналов.
-    workflow_ui.simulate_shifts = lambda cfg,optimize=True,observations=90: simulate_operation_timeline(
-        cfg,optimize=optimize,observations=observations)
-    workflow_ui._sim_plot = _timeline_sim_plot
-    workflow_ui._render_summary = _render_timeline_status
 
     def build(self):
         old_build(self)
         self._cement_events=[]
         self._media_events=[]
         self._parameter_events=[]
-        # Окна изменяют горизонтальную компоновку, не выбрасывая её данные.
         self._master_splitter=self.centralWidget().findChild(QSplitter)
-        top=self.centralWidget().layout().itemAt(0).layout()
-        self._left_toggle=QPushButton('Скрыть левую панель')
-        self._right_toggle=QPushButton('Скрыть правую панель')
+        self._master_splitter.setChildrenCollapsible(True)
+        self._splitter_restore_sizes=[500,930]
+        self._splitter_collapsing=False
+        self._last_splitter_sizes=self._splitter_restore_sizes[:]
+        self._left_toggle=QToolButton(self.centralWidget())
+        self._left_toggle.setText('›')
+        self._left_toggle.setToolTip('Показать левую панель')
+        self._left_toggle.setAccessibleName('Показать левую панель')
+        self._left_toggle.setFixedSize(30,34)
+        self._left_toggle.setStyleSheet('QToolButton {background:#294a60;color:#f4fbff;border:1px solid #3d6480;border-radius:5px;font-weight:700;} QToolButton:hover {background:#386783;}')
         self._left_toggle.clicked.connect(lambda: self._toggle_side('left'))
+        self._right_toggle=QToolButton(self.centralWidget())
+        self._right_toggle.setText('‹')
+        self._right_toggle.setToolTip('Показать правую панель')
+        self._right_toggle.setAccessibleName('Показать правую панель')
+        self._right_toggle.setFixedSize(30,34)
+        self._right_toggle.setStyleSheet('QToolButton {background:#294a60;color:#f4fbff;border:1px solid #3d6480;border-radius:5px;font-weight:700;} QToolButton:hover {background:#386783;}')
         self._right_toggle.clicked.connect(lambda: self._toggle_side('right'))
-        top.insertWidget(0,self._left_toggle)
-        top.insertWidget(1,self._right_toggle)
+        self._left_toggle.hide()
+        self._right_toggle.hide()
+        self._pane_overlay=_PaneOverlay(self)
+        self.centralWidget().installEventFilter(self._pane_overlay)
+        self._master_splitter.splitterMoved.connect(self._collapse_narrow_pane)
+        self._position_pane_buttons()
         # Износ слева переезжает на уже существующую вкладку справа.
         for i in range(self.left.tabs.count()):
             if self.left.tabs.tabText(i)=='Прогноз износа':
@@ -320,7 +239,7 @@ def install(MillWindow):
                     'L/D — отношение длины цилиндрического мелющего тела к его диаметру. '
                     'Например, диаметр 30 мм и L/D=1,2 означает длину 36 мм. '
                     'Для шаров L/D не используется. Коэффициент влияет на массу одной штуки '
-                    'и контактную поверхность, но не бывает количеством тел.')
+                    'и контактную поверхность, но не бывает количеством тел.', 'wear')
         header.sectionClicked.connect(show_media_help)
         media_page=media_table.parentWidget()
         while media_page is not None and media_page.layout() is None:
@@ -330,13 +249,8 @@ def install(MillWindow):
             label.setTextFormat(Qt.TextFormat.RichText)
             label.linkActivated.connect(lambda *_:show_help_dialog(self,'L/D цильпебса',
                 'L/D = длина цильпебса / диаметр. Например: 30 мм × 1,2 = 36 мм. '
-                'Используется для расчёта объёма, массы и контакта одной штуки.'))
+                'Используется для расчёта объёма, массы и контакта одной штуки.', 'wear'))
             media_page.layout().insertWidget(0,label)
-        # Переименование без сброса текущих параметров и сигналов.
-        self.right.tabs.setTabText(self.sim_tab_index,'Симуляция работы')
-        self.right.picker.setItemText(self.sim_tab_index,'Симуляция работы')
-        # Четыре графика требуют достаточной высоты и прокрутки.
-        self.sim_plot.setMinimumHeight(860)
         # Отдельная вкладка для редактирования и просмотра истории.
         self._build_timeline_editor()
         self.history_page=QWidget()
@@ -345,7 +259,7 @@ def install(MillWindow):
                            'марка цемента задаёт действующие пределы, параметры показаны в % от исходного значения.')
         header_text.setWordWrap(True)
         history_layout.addWidget(header_text)
-        PlotPanel=type(self.sim_plot)
+        PlotPanel=type(self.overview_plot)
         self.history_plot=PlotPanel()
         self.history_plot.setMinimumHeight(680)
         history_layout.addWidget(self.history_plot,1)
@@ -359,18 +273,47 @@ def install(MillWindow):
 
     def toggle_side(self, which):
         side=self.left if which=='left' else self.right
-        other=self.right if which=='left' else self.left
-        if side.isVisible():
-            if not other.isVisible(): other.show()
-            side.hide()
-        else:
-            side.show()
-        self._left_toggle.setText('Показать левую панель' if self.left.isHidden() else 'Скрыть левую панель')
-        self._right_toggle.setText('Показать правую панель' if self.right.isHidden() else 'Скрыть правую панель')
-        if self._master_splitter:
-            if self.left.isHidden(): self._master_splitter.setSizes([0,1000])
-            elif self.right.isHidden(): self._master_splitter.setSizes([1000,0])
-            else:self._master_splitter.setSizes([490,920])
+        side.show()
+        self._splitter_collapsing=True
+        try:
+            self._master_splitter.setSizes(self._splitter_restore_sizes)
+        finally:
+            self._splitter_collapsing=False
+        self._left_toggle.hide()
+        self._right_toggle.hide()
+        self._position_pane_buttons()
+
+    def _collapse_narrow_pane(self, *_):
+        if self._splitter_collapsing or not self._master_splitter:
+            return
+        sizes=self._master_splitter.sizes()
+        if len(sizes)!=2:
+            return
+        if min(sizes)>=100:
+            self._last_splitter_sizes=sizes[:]
+            self._splitter_restore_sizes=sizes[:]
+            return
+        which='left' if sizes[0]<100 else 'right'
+        (self.left if which=='left' else self.right).hide()
+        self._left_toggle.setVisible(which=='left')
+        self._right_toggle.setVisible(which=='right')
+        self._splitter_collapsing=True
+        try:
+            self._master_splitter.setSizes([0, sum(sizes)] if which=='left' else [sum(sizes), 0])
+        finally:
+            self._splitter_collapsing=False
+        self._position_pane_buttons()
+
+    def _position_pane_buttons(self):
+        central=self.centralWidget()
+        splitter=self._master_splitter
+        if central is None or splitter is None:
+            return
+        y=splitter.y()+4
+        self._left_toggle.move(4,y)
+        self._right_toggle.move(max(4,central.width()-34),y)
+        self._left_toggle.raise_()
+        self._right_toggle.raise_()
 
     def make_event_hour(self, lay):
         h=QHBoxLayout()
@@ -408,8 +351,8 @@ def install(MillWindow):
     def build_timeline_editor(self):
         tab=QWidget()
         whole=QVBoxLayout(tab)
-        banner=QLabel('Добавляйте события по рабочему дню и часу. Все изменения учитываются '
-                      'с этого момента до следующего изменения. Для проверки нажмите «Пуск» на вкладке «Симуляция работы».')
+        banner=QLabel('Добавляйте события по рабочему дню и часу. Графики обновятся с учётом плана. '
+                      'Смена марки запускает переход заданной длительности.')
         banner.setWordWrap(True)
         whole.addWidget(banner)
         self._make_event_hour(whole)
@@ -420,7 +363,7 @@ def install(MillWindow):
         page=QWidget();lay=QVBoxLayout(page)
         self.change_profile=QComboBox();self.change_profile.addItems(list(PROFILES))
         _join_horizontal(lay,'Марка цемента после смены',self.change_profile)
-        self.add_cement=QPushButton('Записать смену цемента')
+        self.add_cement=QPushButton('Добавить смену марки')
         self.add_cement.clicked.connect(lambda:self._add_timeline('cement'))
         lay.addWidget(self.add_cement)
         self._build_change_tables(lay,'cement')
@@ -463,7 +406,7 @@ def install(MillWindow):
         explain=QLabel('<a href="help" style="color:#ffdb66">ⓘ Что такое L/D и почему число тел целое?</a>')
         explain.linkActivated.connect(lambda *_:show_help_dialog(self,'Мелющие тела',
             'L/D — отношение длины цильпебса к диаметру. Масса всегда пересчитывается '
-            'из целого количества штук. Точное число выгружаемых тел зависит от их текущего размера после износа.'))
+            'из целого количества штук. Точное число выгружаемых тел зависит от их текущего размера после износа.', 'wear'))
         lay.addWidget(explain)
         button=QPushButton('Записать догрузку / выгрузку')
         button.clicked.connect(lambda:self._add_timeline('media'))
@@ -481,7 +424,7 @@ def install(MillWindow):
             _,_,lo,hi=PARAMETERS[key]
             self.parameter_value.setRange(lo,hi)
             try:
-                cfg=self.collect_config()
+                cfg=self.collect_config(check_schedule_horizon=False)
                 val=(cfg['mills'][0][key] if key in ('rpm','power_kw','diameter_m') else cfg[key])
             except Exception:
                 val=lo
@@ -524,7 +467,7 @@ def install(MillWindow):
             row={'hour':h,'profile':self.change_profile.currentText()}
             self._cement_events.append(row)
         elif kind=='media':
-            if int(self.media_chamber.currentText()) > len(self.collect_config()['mills'][0]['chambers']):
+            if int(self.media_chamber.currentText()) > self.chamber_count():
                 show_help_dialog(self,'Камера не найдена','Нельзя менять загрузку несуществующей камеры.')
                 return
             row={'hour':h,'direction':'add' if self.media_direction.currentIndex()==0 else 'remove',
@@ -556,33 +499,38 @@ def install(MillWindow):
             source=getattr(self,'_'+kind+'_events')
             table,result=self._change_tables[kind]
             if kind=='cement':
-                data=[{'Час наработки':r['hour'],'День / час':operation_day(r['hour'],hours),
+                data=[{'Час наработки':r['hour'],'День / час':operation_day(float(r['hour']),hours),
                        'Новая марка':r['profile']} for r in source]
             elif kind=='media':
-                data=[{'Час наработки':r['hour'],'День / час':operation_day(r['hour'],hours),
+                data=[{'Час наработки':r['hour'],'День / час':operation_day(float(r['hour']),hours),
                        'Операция':r['direction'],'Камера':r['target']['chamber'],
-                       'Фракция':f"{r['target']['type']} Ø{r['target']['diameter_mm']:g}",
-                       'Запрошено, т':r['tons']} for r in source]
+                       'Фракция':f"{r['target']['type']} Ø{float(r['target']['diameter_mm']):g}",
+                       'Запрошено, т':r.get('tons')} for r in source]
             else:
-                data=[{'Час наработки':r['hour'],'День / час':operation_day(r['hour'],hours),
+                data=[{'Час наработки':r['hour'],'День / час':operation_day(float(r['hour']),hours),
                        'Переменная':PARAMETERS[r['parameter']][0],
                        'Стало':r['value']} for r in source]
             _fill(self,table,data)
         self._timeline_outcome=None
 
-    def collect(self):
-        cfg=old_collect(self)
+    def collect(self, **kwargs):
+        cfg=old_collect(self, **kwargs)
         cfg['cement_events']=deepcopy(self._cement_events)
         cfg['media_events']=deepcopy(self._media_events)
         cfg['parameter_events']=deepcopy(self._parameter_events)
         return cfg
 
     def load(self,cfg,calculate=False):
+        # У черновика могут быть события за границей текущего отрезка.
+        cfg = deepcopy(cfg)
+        _validate_events(cfg, float('inf'), enforce_count_limits=False)
+        old_load(self,cfg,calculate=False)
         self._cement_events=deepcopy(cfg.get('cement_events',[]))
         self._media_events=deepcopy(cfg.get('media_events',[]))
         self._parameter_events=deepcopy(cfg.get('parameter_events',[]))
-        old_load(self,cfg,calculate=calculate)
         self._refresh_timeline()
+        if calculate:
+            self.schedule()
 
     def sim_done(self,n,result):
         old_done(self,n,result)
@@ -628,6 +576,8 @@ def install(MillWindow):
 
     MillWindow._build=build
     MillWindow._toggle_side=toggle_side
+    MillWindow._collapse_narrow_pane=_collapse_narrow_pane
+    MillWindow._position_pane_buttons=_position_pane_buttons
     MillWindow._make_event_hour=make_event_hour
     MillWindow._current_event_hour=current_event_hour
     MillWindow._build_timeline_editor=build_timeline_editor

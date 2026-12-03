@@ -3,14 +3,16 @@ from __future__ import annotations
 import math
 import numpy as np
 from PySide6.QtCore import QSignalBlocker, Qt
-from PySide6.QtWidgets import (QBoxLayout, QComboBox, QGroupBox, QHBoxLayout, QLabel,
-                               QSizePolicy, QTabWidget, QTableWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout,
+                               QLabel, QPushButton, QScrollArea, QSizePolicy, QTabWidget,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 import production_ui
 import workspace_ui
 import timeline_ui
-import workflow_ui
+from operator_workflow_ui import journal_result, set_journal_archive
 from spatial_model import EDGES, granulometry_rows
 from production_planning import PROFILES, profile_name
+from shift_simulation import operation_day
 
 METRICS=(
     ('throughput','Фактический выпуск','т/ч'),
@@ -26,6 +28,7 @@ METRICS=(
 
 def history_rows(result):
     return [{'Наработка, ч':r['hour'],'Марка цемента':r.get('profile'),
+             'До конца перехода, ч':r.get('cement_remaining_h'),
              **{f'{name}, {unit}':r.get(key) if r.get('quality_available',True)
                 or key not in ('r008','r0045','blaine_proxy') else None
                 for key,name,unit in METRICS},
@@ -77,11 +80,11 @@ def _bars(panel,ax,labels,values,title,unit,colors,precision=1,limit=None):
     ax.grid(axis='y',visible=False)
 
 
-def _dashboard(w,cfg,quality):
+def _dashboard(w,cement,quality):
     panel=w.overview_plot
     _begin(panel)
     axes=panel.figure.subplots(3,2,squeeze=False)
-    rules=PROFILES[profile_name(cfg)]
+    rules=PROFILES[cement['profile']] if not cement['remaining_h'] else {}
     for i,(key,title,unit) in enumerate((
             ('r008','R0,08','%'),('r0045','R0,045','%'),('blaine_proxy','Блейн','см²/г'))):
         ax=axes[i,0]
@@ -184,57 +187,94 @@ def _psd(w,quality):
     panel.canvas.draw_idle()
 
 
-SEGMENT_GROUPS=(
-    ('quality','Качество'),('throughput','Производительность'),
-    ('media','Мелющие тела'),('material','Материал и перегородка'),
-)
-
-
 def _segment_graph(w):
     if not getattr(w,'_current_views_ready',False):
         return
     segments=w._sim_segments
     panel=w._segment_plot
-    if not segments:
-        w._segment_note.setText('Результатов пока нет. Укажите параметры и нажмите «Пуск».')
+    if not w._sim_dirty and w._sim_result is not None:
+        result = w._sim_result
+        shown_plan = getattr(w, '_segment_pending_plan', {}) or {}
+        index = len(segments) + 1 if w._segment_pending_continuing else 1
+        caption = f'Незаписанный прогноз №{index} · {result["profile"]}'
+    elif segments:
+        seg = segments[-1]
+        result = seg['result']
+        shown_plan = seg.get('plan', {}) or {}
+        caption = f'Последняя запись №{seg["index"]} · {seg["cement"]}'
+    else:
+        w._segment_note.setText('Графики обновятся после расчёта параметров.')
+        w._simulation_view.reload_table.setRowCount(0)
+        w._simulation_view.reload_table.hide()
+        w._simulation_view.reload_heading.hide()
         if getattr(w,'_segment_chart_key',None)!='empty':
             w._segment_chart_key='empty'
             _empty(panel,'Здесь появятся графики текущего отрезка.')
         return
-    seg=segments[-1]
-    result=seg['result']
     rows=result.get('baseline',[])
     if not rows:
         _empty(panel,'Нет расчётных точек отрезка.')
         return
-    suffix=(' · предыдущий отрезок, идёт новый расчёт' if w._sim_running else
-            ' · предыдущий завершённый расчёт (параметры изменены)' if w._sim_dirty else '')
-    w._segment_note.setText(f"Отрезок №{seg['index']} · {seg['cement']} · {result['hours']:g} ч"+suffix+
-                           '\nГрафики от 0 до конца этого запуска, без предыдущих отрезков.')
+    plan = shown_plan
+    reloads = []
+    for event in plan.get('manual_reloads', []):
+        reloads.append((float(event['hour']), int(event['chamber']), event,
+                        float(event['tons'])))
+    for event in plan.get('media_events', []):
+        if event.get('direction') == 'add':
+            reloads.append((float(event['hour']), int(event['target']['chamber']),
+                            event['target'], float(event.get('tons', 0.))))
+    reloads.sort(key=lambda item: item[0])
+    table = w._simulation_view.reload_table
+    table.setRowCount(len(reloads))
+    day_hours = float(result.get('hours_per_day', 8.))
+    for index, (hour, chamber, target, tons) in enumerate(reloads):
+        values = (f'{hour:g}', operation_day(hour, day_hours), str(chamber),
+                  f"{target.get('type', '')} · {target.get('material', '')} Ø{float(target.get('diameter_mm', 0)):g} мм",
+                  f'{tons:g}')
+        for column, value in enumerate(values):
+            table.setItem(index, column, QTableWidgetItem(str(value)))
+    w._simulation_view.reload_heading.setVisible(bool(reloads))
+    table.setVisible(bool(reloads))
+    if reloads:
+        table.resizeColumnsToContents()
+    w._segment_note.setText(f'{caption} · {result["hours"]:g} ч')
     key=w._segment_kind.currentData()
-    cache=(id(result),key)
-    if getattr(w,'_segment_chart_key',None)==cache:
+    compact=w._simulation_view.compact_charts
+    cache=(id(result),key,compact)
+    previous=getattr(w,'_segment_chart_key',None)
+    if previous==cache:
         return
+    hour=panel.hour_spin.value() if isinstance(previous,tuple) and previous[0]==id(result) else result['hours']
     w._segment_chart_key=cache
+    stacked=key=='media' and compact
+    panel.setMinimumHeight(720 if stacked else 440)
     _begin(panel)
     x=[float(r['hour']) for r in rows]
     if key=='quality':
         axes=panel.figure.subplots(3,1,squeeze=False).ravel()
         metrics=[('r008','R0,08','%'),('r0045','R0,045','%'),('blaine_proxy','Блейн (расчётный)','см²/г')]
+    elif key=='cement':
+        axes = [panel.figure.add_subplot(111)]
+        metrics = [('cement_shares', 'Расчётные доли марок', '%')]
     elif key=='throughput':
         axes=panel.figure.subplots(2,1,squeeze=False).ravel()
         metrics=[('throughput','Производительность','т/ч'),('production_t','Выпуск за отрезок','т')]
     elif key=='media':
-        axes=panel.figure.subplots(2,2,squeeze=False).ravel()
+        rows_count, columns_count = (4, 1) if stacked else (2, 2)
+        axes=panel.figure.subplots(rows_count,columns_count,squeeze=False).ravel()
+        diameter_title='Средний диаметр' if compact else 'Средний диаметр по камерам'
         metrics=[('media_mass_t','Масса загрузки','т'),('piece_count','Количество тел','шт'),
-                 ('chamber_diameters_mm','Средний диаметр по камерам','мм'),
+                 ('chamber_diameters_mm',diameter_title,'мм'),
                  ('wear_cumulative_t','Износ за отрезок','т')]
     else:
         axes=panel.figure.subplots(2,1,squeeze=False).ravel()
         metrics=[('material_hold_t','Запас материала','т'),('clog_fraction','Засорение перегородки','%')]
     for ax,(metric,title,unit) in zip(axes,metrics):
         panel.axis(ax,title,'Часы от начала отрезка',unit)
-        if metric=='chamber_diameters_mm':
+        if metric=='cement_shares':
+            _plot_cement_shares(ax, rows, x)
+        elif metric=='chamber_diameters_mm':
             names=sorted({n for r in rows for n in r.get(metric,{})})
             for i,name in enumerate(names):
                 ax.plot(x,[r.get(metric,{}).get(name,np.nan) for r in rows],label=name,color=COLORS[i%len(COLORS)])
@@ -253,26 +293,32 @@ def _segment_graph(w):
                 if any(v is not None for v in target):
                     ax.plot(x,target,ls='--',lw=1,color='#ef7784',label=label)
         ax.set_xlim(0,max(float(result['hours']),.01))
-        if len(ax.get_legend_handles_labels()[0])>1:
-            ax.legend(fontsize=7,frameon=False,labelcolor=INK,ncol=2)
+        for reload_index, (reload_hour, *_rest) in enumerate(reloads):
+            ax.axvline(reload_hour, color='#e9ad73', lw=1.1, alpha=.72,
+                       linestyle=':', label='Плановая догрузка' if reload_index == 0 else '_nolegend_')
+        if len(ax.get_legend_handles_labels()[0]) > (0 if key == 'cement' else 1):
+            ax.legend(fontsize=7,frameon=False,labelcolor=INK,ncol=1 if compact else 2)
     panel.set_time_range(result['hours'])
-    panel.hour_spin.setValue(result['hours'])
+    panel.hour_spin.setValue(hour)
     panel.canvas.draw_idle()
 
 
-class _ResponsivePair(QWidget):
-    """Two columns in a wide viewport; stack them in a narrow one."""
-    def __init__(self,left,right):
-        super().__init__()
-        self.row=QBoxLayout(QBoxLayout.Direction.TopToBottom,self)
-        self.row.setContentsMargins(0,0,0,0)
-        self.row.addWidget(left,1,Qt.AlignmentFlag.AlignTop)
-        self.row.addWidget(right,1,Qt.AlignmentFlag.AlignTop)
-    def resizeEvent(self,event):
-        super().resizeEvent(event)
-        direction=(QBoxLayout.Direction.TopToBottom if self.width()<720
-                   else QBoxLayout.Direction.LeftToRight)
-        if direction!=self.row.direction():self.row.setDirection(direction)
+def _plot_cement_shares(ax, rows, x):
+    names = sorted({name for row in rows for name, share in row.get('cement_shares', {}).items() if share})
+    for i, name in enumerate(names):
+        ax.plot(x, [100 * row['cement_shares'].get(name, 0.) if 'cement_shares' in row else np.nan
+                    for row in rows], label=name, color=COLORS[i % len(COLORS)], lw=1.8)
+    if not names:
+        ax.text(.5, .5, 'В записи нет долей марок', color=INK, ha='center', transform=ax.transAxes)
+    ax.set_ylim(0, 100)
+
+
+def _scroll_view(widget):
+    scroll = QScrollArea()
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setWidgetResizable(True)
+    scroll.setWidget(widget)
+    return scroll
 
 
 def _current(w):
@@ -286,17 +332,21 @@ def _current(w):
     cfg,run,quality,_=p
     previous=getattr(w,'_sim_segments',[])
     continuing=bool(previous and w._segment_continue.isChecked())
-    hour=sum(float(s['result']['hours']) for s in previous) if continuing else 0.
+    hour = w._session_history_result['hours'] if continuing else 0.
+    cement = quality.get('cement_state') or {'profile': profile_name(cfg), 'remaining_h': 0.}
+    grade = cement['profile']
+    if cement['remaining_h']:
+        grade += f' · переход ещё {cement["remaining_h"]:g} ч'
     w._workspace_overview_hint.setText(
-        f'Состояние перед следующим пуском · наработка {hour:g} ч. '
+        f'Начало следующего отрезка · {hour:g} ч наработки · {grade}. '
         f'Заданная подача {quality["requested_product_tph"]:.2f} т/ч, '
-        f'ограничение по загрузке {quality["charge_capacity_tph"]:.2f} т/ч. '
-        'Плановые изменения ещё не выполнены.')
+        f'ограничение по загрузке {quality["charge_capacity_tph"]:.2f} т/ч.'
+        + ('\n' + w._history_notice if w._history_notice else ''))
     if not quality['quality_available']:
         for label in w.metrics[3:]:label.setText('—')
     page=w._current_tabs.currentIndex()
     if page==0:
-        _dashboard(w,cfg,quality)
+        _dashboard(w,cement,quality)
     elif page==1:
         w._refresh_grinding_stages()
     elif page==2:
@@ -312,8 +362,9 @@ def _selected_row(w,rows):
     return rows[i] if 0<=i<len(rows) else rows[-1]
 
 def _table_view(w):
-    r=getattr(w,'_session_history_result',None)
+    r=journal_result(w)
     rows=(r or {}).get('baseline',[])
+    w._history_data_heading.setText(w._history_table_kind.currentText())
     if not rows:
         w._history_hour.setEnabled(False)
         _fill(w,w._history_data,[])
@@ -336,13 +387,13 @@ def _table_view(w):
     _fill(w,w._history_data,data)
 
 def _history_graph(w):
-    r=getattr(w,'_session_history_result',None)
+    r=journal_result(w)
     panel=w._journal_graph
     rows=(r or {}).get('baseline',[])
     panel.figure.clear()
     if not rows:
         ax=panel.figure.add_subplot(111)
-        ax.text(.5,.5,'Запустите симуляцию работы',ha='center',va='center',color='#ebf5fc',transform=ax.transAxes)
+        ax.text(.5,.5,'Запишите отрезок на вкладке «Симуляция работы»',ha='center',va='center',color='#ebf5fc',transform=ax.transAxes)
         ax.set_axis_off()
         panel.time_controls.hide()
         panel.hour_readout.hide()
@@ -380,7 +431,10 @@ def _history_graph(w):
                 cb.ax.yaxis.label.set_color('#aec0ce')
     else:
         ax=panel.figure.add_subplot(111)
-        if key in ('media_by_fraction_t','diameter_by_fraction_mm','wear_by_fraction_g_t'):
+        if key == 'cement_shares':
+            panel.axis(ax, 'Расчётные доли марок', 'Наработка, ч', '%')
+            _plot_cement_shares(ax, rows, x)
+        elif key in ('media_by_fraction_t','diameter_by_fraction_mm','wear_by_fraction_g_t'):
             names=sorted({k for r in rows for k in r.get(key,{})})
             units={'media_by_fraction_t':'т','diameter_by_fraction_mm':'мм','wear_by_fraction_g_t':'г/т'}
             panel.axis(ax,w._history_graph_kind.currentText(),'Наработка, ч',units[key])
@@ -402,7 +456,7 @@ def _history_graph(w):
                 if any(v is not None for v in values):
                     ax.plot(x,values,ls='--',label=label,color='#ff7878')
         if ax.get_legend_handles_labels()[0]:
-            ax.legend(fontsize=8,frameon=False,labelcolor='#ebf5fc',ncol=2)
+            ax.legend(fontsize=8,frameon=False,labelcolor='#ebf5fc',ncol=1 if panel.width()<550 else 2)
     panel.figure.tight_layout(pad=2)
     if key!='distribution':
         panel.set_time_range(r['hours'])
@@ -414,10 +468,10 @@ def _history_graph(w):
     panel.canvas.draw_idle()
 
 def _journal(w):
-    r=getattr(w,'_session_history_result',None)
+    r=journal_result(w)
     rows=(r or {}).get('baseline',[])
     if getattr(w,'_journal_result_id',None)!=id(r):
-        if r is not None:workspace_ui._journal_view(w,r)
+        workspace_ui._journal_view(w,r)
         w._journal_result_id=id(r)
         with QSignalBlocker(w._history_hour):
             w._history_hour.clear()
@@ -442,6 +496,13 @@ def install(MillWindow,PlotPanel):
     def build(w):
         w._current_views_ready=False
         old_build(w)
+        # Резервируем место под курсоры до показа старых панелей с PNG.
+        for panel in (w.fraction_plot, w.history_plot, w.forecast_plot):
+            for control, height in ((panel.time_controls, 35), (panel.hour_readout, 32)):
+                policy = control.sizePolicy()
+                policy.setRetainSizeWhenHidden(True)
+                control.setSizePolicy(policy)
+                control.setFixedHeight(height)
         tabs=w.right.tabs
         overview=tabs.widget(0)
         journal=tabs.widget(w.timeline_editor_index)
@@ -453,21 +514,39 @@ def install(MillWindow,PlotPanel):
         w._workspace_overview_hint.show()
         current_layout.addWidget(current,1)
         history=QTabWidget()
+        history.tabBar().setStyleSheet('QTabBar::tab {min-width:70px;}')
+        history_root=QWidget()
+        history_layout=QVBoxLayout(history_root)
+        history_layout.setContentsMargins(2,2,2,2)
+        archive_layout=QHBoxLayout()
+        archive_button=QPushButton('Архив…')
+        archive_button.clicked.connect(lambda: w.database.open_series())
+        archive_layout.addWidget(archive_button)
+        w._journal_current=QPushButton('К текущей серии')
+        w._journal_current.clicked.connect(lambda: set_journal_archive(w))
+        archive_layout.addWidget(w._journal_current)
+        w._journal_current.hide()
+        archive_layout.addStretch(1)
+        history_layout.addLayout(archive_layout)
+        w._journal_heading=QLabel('Текущая серия')
+        w._journal_heading.setTextFormat(Qt.TextFormat.PlainText)
+        w._journal_heading.setWordWrap(True)
+        history_layout.addWidget(w._journal_heading)
+        history_layout.addWidget(history,1)
         with QSignalBlocker(tabs),QSignalBlocker(w.right.picker):
             tabs.removeTab(0);tabs.insertTab(0,current_root,'Обзор')
             tabs.removeTab(w.timeline_editor_index)
-            tabs.insertTab(w.timeline_editor_index,history,'Журнал')
+            tabs.insertTab(w.timeline_editor_index,history_root,'Журнал')
             w.right.picker.setItemText(w.timeline_editor_index,'Журнал')
             for i in range(tabs.count()):
                 if i not in (0,3,w.sim_tab_index,w.timeline_editor_index):
                     workspace_ui._visible_page(w.right,i,False)
-            w.overview_hours.parentWidget().hide()
             ol=overview.layout()
             # Leave KPI cards compact, reserve remaining space for real charts.
             for i in range(ol.count()):
                 item=ol.itemAt(i)
                 widget=item.widget()
-                if widget is not None and widget not in (w.overview_plot,w.derived_label,w.quality_status):
+                if widget is not None and widget not in (w.overview_plot,w.derived_label):
                     widget.hide()
                 ol.setStretch(i,0)
             for metric in w.metrics:
@@ -476,26 +555,22 @@ def install(MillWindow,PlotPanel):
                 card.setFixedHeight(72)
             w.metrics[0].parentWidget().setTitle('Расчётный выпуск, т/ч')
             w.metrics[1].parentWidget().setTitle('Накопленный износ, т')
-            for label in (w.derived_label,w.quality_status):
-                label.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Maximum)
-                label.setWordWrap(True)
-                ol.removeWidget(label)
-                ol.insertWidget(ol.indexOf(w.overview_plot),label)
-                label.show()
-            w.overview_plot.setMinimumHeight(340)
+            w.quality_status.hide()
+            w.derived_label.hide()
+            w.overview_plot.setMinimumHeight(420)
             w.overview_plot.setMaximumHeight(16777215)
             w.overview_plot.time_controls.hide()
             w.overview_plot.hour_readout.hide()
             w.overview_plot.show()
             ol.setStretch(ol.indexOf(w.overview_plot),1)
-            current.addTab(overview,'На данный момент')
+            current.addTab(_scroll_view(overview),'На данный момент')
             current.addTab(w._grind_stages,'Контроль помола')
             media=w._media_stages.widget(0)
             with QSignalBlocker(w._media_stages):
                 w._media_stages.removeTab(0)
-            current.addTab(media,'Мелющие тела')
             w.start_plot.setMinimumHeight(260)
             w.start_table.setMinimumHeight(150)
+            current.addTab(_scroll_view(media),'Мелющие тела')
             psd=QWidget(); pl=QVBoxLayout(psd)
             choices=QHBoxLayout()
             w._psd_mode=QComboBox()
@@ -516,6 +591,7 @@ def install(MillWindow,PlotPanel):
             graphs=QWidget(); gl=QVBoxLayout(graphs)
             w._history_graph_kind=QComboBox()
             for key,name,unit in METRICS:w._history_graph_kind.addItem(name,key)
+            w._history_graph_kind.addItem('Переход между марками', 'cement_shares')
             for label,key in (('Распределение шаров по диаметрам','distribution'),
                               ('Масса фракций','media_by_fraction_t'),
                               ('Диаметры фракций','diameter_by_fraction_mm'),
@@ -523,8 +599,9 @@ def install(MillWindow,PlotPanel):
                 w._history_graph_kind.addItem(label,key)
             gl.addWidget(w._history_graph_kind)
             w._journal_graph=PlotPanel()
+            w._journal_graph.setMinimumHeight(350)
             gl.addWidget(w._journal_graph,1)
-            history.addTab(graphs,'Графики')
+            history.addTab(_scroll_view(graphs),'Графики')
             content=journal.widget()
             jl=content.layout()
             w.history_plot.hide()
@@ -538,64 +615,9 @@ def install(MillWindow,PlotPanel):
             row.addWidget(w._history_table_kind,1);row.addWidget(w._history_hour)
             w._history_data=QTableWidget();w._read_only_table(w._history_data)
             w._history_data.setMinimumHeight(300)
-            jl.insertWidget(2,controls);jl.insertWidget(3,w._history_data)
-            # Keep controls inside the simulation tab, above its scrolling body.
-            sim_scroll=tabs.widget(w.sim_tab_index)
-            sim_content=sim_scroll.widget()
-            sim_layout=sim_content.layout()
-            options=sim_layout.itemAt(0).widget()
-            if not isinstance(options,QGroupBox):
-                raise RuntimeError('Не найдены параметры отрезка')
-            root=QWidget()
-            rl=QVBoxLayout(root);rl.setContentsMargins(4,4,4,4);rl.setSpacing(6)
-            line=QHBoxLayout()
-            w.sim_run_btn.setText('Пуск')
-            w.sim_run_btn.setMinimumHeight(38)
-            w.sim_apply.setToolTip('Перенести предложенные операции догрузки/выгрузки в план')
-            line.addWidget(w.sim_run_btn,1);line.addWidget(w.sim_apply,1)
-            rl.addLayout(line)
-            rl.addWidget(w._segment_continue)
-            tabs.removeTab(w.sim_tab_index)
-            tabs.insertTab(w.sim_tab_index,root,'Симуляция работы')
-            rl.addWidget(sim_scroll,1)
-            sim_scroll.show()
-            sim_content.show()
-            # Retain original parameter widgets, status and table with callbacks.
-            while sim_layout.count():
-                item=sim_layout.takeAt(0)
-                widget=item.widget()
-                if widget is not None and widget not in (options,w.sim_status,w.sim_table):
-                    widget.hide()
-            result_box=QGroupBox('Результат расчёта и предложенные операции')
-            result_layout=QVBoxLayout(result_box)
-            w.sim_status.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Maximum)
-            w.sim_status.setAlignment(Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignLeft)
-            result_layout.addWidget(w.sim_status)
-            w.sim_table.setMinimumHeight(90);w.sim_table.setMaximumHeight(155)
-            result_layout.addWidget(w.sim_table)
-            result_layout.addStretch(1)
-            options.setMinimumWidth(0)
-            options.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Maximum)
-            result_box.setMinimumWidth(0)
-            result_box.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Maximum)
-            sim_layout.addWidget(_ResponsivePair(options,result_box))
-            options.show();w.sim_status.show();w.sim_table.show()
-            w._segment_note=QLabel('')
-            w._segment_note.setWordWrap(True)
-            w._segment_note.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Maximum)
-            sim_layout.addWidget(w._segment_note)
-            choice=QHBoxLayout()
-            w._segment_kind=QComboBox()
-            for key,title in SEGMENT_GROUPS:w._segment_kind.addItem(title,key)
-            choice.addWidget(QLabel('Графики отрезка:'));choice.addWidget(w._segment_kind,1)
-            sim_layout.addLayout(choice)
-            # Independent local time cursor, not synchronized with cumulative journal.
-            w._segment_plot=PlotPanel()
-            w._segment_plot.setMinimumHeight(440)
-            w._segment_plot.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Expanding)
-            sim_layout.addWidget(w._segment_plot,1)
-            w._segment_plot.show()
-            w.sim_plot.hide()
+            w._history_data_heading=QLabel(w._history_table_kind.currentText())
+            w._history_data_heading.setStyleSheet('font-weight:600; color:#f2e39a; padding-top:4px;')
+            jl.insertWidget(2,controls);jl.insertWidget(3,w._history_data_heading);jl.insertWidget(4,w._history_data)
             w._current_tabs=current;w._journal_tabs=history
             tabs.setCurrentIndex(0);w.right.picker.setCurrentIndex(0)
         w._workspace_panels=[p for p in w._workspace_panels if p is not w.overview_plot]
@@ -603,6 +625,7 @@ def install(MillWindow,PlotPanel):
         w._psd_mode.currentIndexChanged.connect(lambda *_:_current(w))
         w._psd_fraction.currentIndexChanged.connect(lambda *_:_current(w))
         w._segment_kind.currentIndexChanged.connect(lambda *_:_segment_graph(w))
+        w._simulation_view.chart_layout_changed.connect(lambda: _segment_graph(w))
         w.sim_run_btn.clicked.connect(lambda *_:_segment_graph(w))
         _segment_graph(w)
         current.currentChanged.connect(lambda *_:_current(w))
@@ -610,10 +633,6 @@ def install(MillWindow,PlotPanel):
         w._history_table_kind.currentIndexChanged.connect(lambda *_:_table_view(w))
         w._history_hour.currentIndexChanged.connect(lambda *_:_table_view(w))
         w._history_graph_kind.currentIndexChanged.connect(lambda *_:_history_graph(w))
-        # Перехват старых функций после сборки всех расширений.
-        workspace_ui._one_sim_chart=lambda *_:None
-        workflow_ui._sim_plot=lambda *_:None
-        timeline_ui._timeline_sim_plot=lambda *_:None
 
     def render(w):
         if not getattr(w,'_current_views_ready',False):
@@ -622,6 +641,8 @@ def install(MillWindow,PlotPanel):
         if i==0:return _current(w)
         if i==w.timeline_editor_index:return _journal(w)
         if i==w.sim_tab_index:
+            from workflow_ui import request_simulation_refresh
+            request_simulation_refresh(w)
             old_render(w)
             return _segment_graph(w)
         return old_render(w)
@@ -635,9 +656,13 @@ def install(MillWindow,PlotPanel):
     def schedule(w,*args):
         old_schedule(w,*args)
         if getattr(w,'_current_views_ready',False) and not w._loading and w._sim_dirty:
-            w.sim_status.setText('Параметры изменены. Нажмите «Пуск» для нового расчёта.')
+            if w._sim_segments and not w._segment_continue.isChecked():
+                w.sim_status.setText('Готовится прогноз. Первая запись откроет новую серию.')
+            else:
+                w.sim_status.setText('Готовится прогноз по текущим параметрам.')
             w.sim_status.setStyleSheet('color:#a9bece')
             w.sim_table.setRowCount(0)
+            w.sim_table.hide()
             if w.right.tabs.currentIndex()==w.sim_tab_index:_segment_graph(w)
 
     MillWindow._build=build

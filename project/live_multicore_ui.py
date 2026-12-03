@@ -1,30 +1,20 @@
-"""Responsive live recalculation across several CPU cores.
-
-Heavy wear/fineness/reload computations run in persistent spawn processes,
-coalesced by a Qt debounce. Only visible QtAgg widgets are painted by the
-main GUI thread. Simulation opt-in stays explicit: moving a slider must not
-trigger an expensive optimization of 1–3 body-reload combinations.
-"""
+"""Фоновый расчёт текущего среза с задержкой ввода и проверкой актуальности."""
 from __future__ import annotations
 
 from copy import deepcopy
-import math
 import threading
-from PySide6.QtCore import (QObject, QEvent, QTimer, QThreadPool, QRunnable,
-                            Signal, Slot, Qt, QSignalBlocker)
-from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout,
-                               QGroupBox, QLabel, QAbstractScrollArea,
-                               QSizePolicy)
+from PySide6.QtCore import QObject, QEvent, QTimer, QThreadPool, QRunnable, Signal, Slot, Qt
+from PySide6.QtWidgets import QApplication, QAbstractScrollArea, QAbstractSpinBox, QComboBox, QLabel, QSlider
 
 import live_preview_core
 import mill_visual_ui
-import operator_workflow_ui
 import workspace_ui
+from workflow_ui import cancel_simulation, request_simulation_refresh
 
 
 class _Signals(QObject):
-    ready=Signal(int,str,object)
-    failed=Signal(int,str,str)
+    ready = Signal(int, object)
+    failed = Signal(int, str)
 
 
 class _SignalGate:
@@ -59,35 +49,30 @@ class _WorkerSignals:
 
 
 class _Task(QRunnable):
-    def __init__(self,signals,version,kind,cfg,hours=0.):
+    def __init__(self, signals, version, cfg):
         super().__init__()
-        self.signals=signals
-        self.version=version
-        self.kind=kind
-        self.cfg=cfg
-        self.hours=hours
+        self.signals = signals
+        self.version = version
+        self.cfg = cfg
 
     def run(self):
         if self.signals.closed.is_set():
             return
         try:
-            if self.kind=='overview':
-                value=live_preview_core.calculate_overview(
-                    self.cfg,self.hours,parallel=True)
-            else:
-                value=live_preview_core.calculate_preview(self.cfg,parallel=True)
-            self.signals.ready.emit(self.version,self.kind,value)
+            value = live_preview_core.calculate_preview(self.cfg)
         except Exception as exc:
-            self.signals.failed.emit(self.version,self.kind,str(exc))
+            self.signals.failed.emit(self.version, str(exc))
+        else:
+            self.signals.ready.emit(self.version, value)
 
 
 class WheelGuard(QObject):
-    """Wheel scrolls the page, never changes collapsed graph selections."""
+    """Колесо прокручивает страницу над полями и закрытыми списками."""
     def eventFilter(self,obj,event):
-        if not isinstance(obj,QComboBox) or event.type()!=QEvent.Type.Wheel:
+        if event.type() != QEvent.Type.Wheel or not isinstance(obj, (QComboBox, QAbstractSpinBox, QSlider)):
             return False
         # Mouse wheel can still be used to scroll an explicitly opened popup.
-        if obj.view().isVisible():
+        if isinstance(obj, QComboBox) and obj.view().isVisible():
             return False
         parent=obj.parentWidget()
         while parent is not None:
@@ -102,129 +87,102 @@ class WheelGuard(QObject):
 
 
 class PreviewController(QObject):
-    def __init__(self,window):
+    def __init__(self, window):
         super().__init__(window)
-        self.window=window
-        self.signal=_WorkerSignals(_Signals(self), ('ready', 'failed'))
-        self.closed=False
-        self.signal.ready.connect(self._ready,Qt.ConnectionType.QueuedConnection)
-        self.signal.failed.connect(self._failed,Qt.ConnectionType.QueuedConnection)
-        self.pool=QThreadPool(window)
+        self.window = window
+        self.signal = _WorkerSignals(_Signals(self), ('ready', 'failed'))
+        self.signal.ready.connect(self._ready, Qt.ConnectionType.QueuedConnection)
+        self.signal.failed.connect(self._failed, Qt.ConnectionType.QueuedConnection)
+        self.pool = QThreadPool(window)
         self.pool.setMaxThreadCount(2)
-        self.version=0
-        self.running={'preview':False,'overview':False}
-        self.latest={'preview':None,'overview':None}
-        self.timer=QTimer(self)
+        self.closed = self.running = False
+        self.version = 0
+        self.prepared_version = -1
+        self.latest = None
+        self.timer = QTimer(self)
         self.timer.setSingleShot(True)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.setInterval(1000)
-        self.timer.timeout.connect(lambda:self.submit('preview'))
-        self.overview_timer=QTimer(self)
-        self.overview_timer.setSingleShot(True)
-        self.overview_timer.setInterval(1000)
-        self.overview_timer.timeout.connect(lambda:self.submit('overview'))
-        self.last_cfg=None
+        self.timer.timeout.connect(self.submit)
 
     def mark(self):
         if self.closed:
             return
-        self.version+=1
-        self.window._overview_cached=None
-        self.window._overview_cached_version=-1
-        # Пересчитываем только после секунды без новых изменений.
-        self.latest['preview']=None
-        self.latest['overview']=None
+        self.version += 1
+        self.latest = None
         self.timer.start()
-        self.overview_timer.stop()
-        if hasattr(self.window,'_workspace_overview_hint'):
-            self.window._workspace_overview_hint.setText('Параметры изменились — ожидается текущий расчёт.')
+        self.window._workspace_overview_hint.setText('Параметры изменились — ожидается текущий расчёт.')
 
-    def submit(self,kind):
-        w=self.window
+    def submit(self):
+        w = self.window
         if self.closed or w._loading:
             return
         try:
-            cfg=deepcopy(w.collect_config())
-            segments=getattr(w,'_sim_segments',[])
-            if segments and w._segment_continue.isChecked():
-                from operation_timeline import continuation_config
-                last=segments[-1]
-                cfg['_preview_state']=continuation_config(cfg,last['result'],last['snapshot'])['_continuation']
-        except Exception as e:
-            w.statusBar().showMessage('Проверьте ввод: '+str(e))
-            w._workspace_overview_hint.setText(str(e))
-            return
-        hrs=(w.overview_hours.value() if kind=='overview'
-             else 0.)
-        self.latest[kind]=(self.version,cfg,hrs)
-        if self.running[kind]:
-            return  # newest configuration is dispatched after active job
-        self._dispatch(kind)
-
-    def _dispatch(self,kind):
-        if self.closed:
-            return
-        item=self.latest[kind]
-        if item is None:
-            return
-        self.latest[kind]=None
-        self.running[kind]=True
-        version,cfg,hrs=item
-        if kind=='overview':
-            self.window.overview_hours_note.setText(
-                f'Рассчитываю обзор за {hrs:g} ч на нескольких ядрах…')
-        self.pool.start(_Task(self.signal,version,kind,cfg,hrs))
-
-    @Slot(int,str,object)
-    def _ready(self,version,kind,value):
-        if self.closed:
-            return
-        self.running[kind]=False
-        w=self.window
-        if version==self.version and not (kind=='overview' and
-                abs(float(value.get('hours',-1)) - self.window.overview_hours.value())>.01):
-            if kind=='overview':
-                w._overview_cached=value
-                w._overview_cached_version=version
-                w.overview_hours_note.setText(
-                    f'Обзор: {w.overview_hours.value():g} ч, '
-                    f'{len(value.get("baseline",[]))} точек. '
-                    'Ползунок под графиком выбирает час просмотра.')
-                if w.right.tabs.currentIndex()==0:
-                    workspace_ui._overview_plot(w,value)
+            from model import validate
+            from operation_timeline import continuation_config
+            cfg = w.collect_config(check_schedule_horizon=False)
+            if not w.database.restore_history(cfg):
+                return
+            continuing = bool(w._sim_segments and w._segment_continue.isChecked())
+            if continuing:
+                last = w._sim_segments[-1]
+                prepared = continuation_config(cfg, last['result'], last['snapshot'])
+                validate(prepared)
+                cfg['_preview_state'] = prepared['_continuation']
             else:
-                cfg,run,quality,reco=(value[k] for k in ('cfg','run','quality','reco'))
-                w.config_data=deepcopy(cfg)
-                w.run_data=run
-                w.quality_data=quality
-                w._set_lab(cfg)
-                w._preview_payload_version=version
-                w._draw_results(cfg,run,quality,reco)
-                if w.right.tabs.currentIndex()==0 and w._overview_cached is not None:
-                    workspace_ui._overview_plot(w,w._overview_cached)
-                extra=(' (один процесс)' if not value['parallel'] else
-                       f' ({value["workers"]} вычислительных ядра)')
-                w.statusBar().showMessage(
-                    'Текущее состояние рассчитано в фоновом процессе' if value['parallel'] else 'Текущее состояние рассчитано')
-        if self.latest[kind] is not None:
-            self._dispatch(kind)
+                validate(cfg)
+        except Exception as exc:
+            w.statusBar().showMessage('Проверьте ввод: ' + str(exc))
+            w._workspace_overview_hint.setText(str(exc))
+            w.sim_status.setText(str(exc))
+            return
+        self.prepared_version = self.version
+        w.sim_run_btn.setEnabled(not w._sim_running)
+        w.database.refresh_record_action()
+        self.latest = (self.version, cfg)
+        self._dispatch()
+        request_simulation_refresh(w)
 
-    @Slot(int,str,str)
-    def _failed(self,version,kind,error):
+    def _dispatch(self):
+        if self.closed or self.running or self.latest is None:
+            return
+        version, cfg = self.latest
+        self.latest = None
+        self.running = True
+        self.pool.start(_Task(self.signal, version, cfg))
+
+    @Slot(int, object)
+    def _ready(self, version, value):
         if self.closed:
             return
-        self.running[kind]=False
-        if version==self.version:
-            self.window.statusBar().showMessage(
-                f'Ошибка пересчёта {kind}: {error}',12000)
-        if self.latest[kind] is not None:
-            self._dispatch(kind)
+        self.running = False
+        if version == self.version:
+            w = self.window
+            cfg, run, quality, reco = (value[k] for k in ('cfg', 'run', 'quality', 'reco'))
+            w.config_data = deepcopy(cfg)
+            w.run_data = run
+            w.quality_data = quality
+            w._set_lab(cfg)
+            w._preview_payload_version = version
+            w._draw_results(cfg, run, quality, reco)
+            w.statusBar().showMessage(
+                'Текущее состояние рассчитано в фоновом процессе' if value['parallel']
+                else 'Текущее состояние рассчитано')
+        self._dispatch()
 
+    @Slot(int, str)
+    def _failed(self, version, error):
+        if self.closed:
+            return
+        self.running = False
+        if version == self.version:
+            self.window.statusBar().showMessage('Ошибка текущего расчёта: ' + error, 12000)
+        self._dispatch()
 
     def shutdown(self):
-        self.closed=True
+        self.closed = True
         self.timer.stop()
-        self.overview_timer.stop()
-        self.latest={'preview':None,'overview':None}
+        self.latest = None
         self.signal.close()
         self.pool.clear()
 
@@ -243,7 +201,6 @@ class _ShutdownController(QObject):
         self.timer=QTimer(self)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self._poll)
-        from PySide6.QtWidgets import QApplication
         app=QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._about_to_quit)
@@ -258,9 +215,17 @@ class _ShutdownController(QObject):
         for timer in w.findChildren(QTimer):
             timer.stop()
         w._live_controller.shutdown()
+        cancel_simulation(w)
         w._sim_signals.close()
+        if w._report_cancel_event is not None:
+            w._report_cancel_event.set()
+        w._report_signals.close()
+        database = getattr(w, 'database', None)
+        if database is not None:
+            database.shutdown()
         for pool in self._pools():
-            pool.clear()
+            if database is None or pool is not database.stage_pool:
+                pool.clear()
         for animation in w.findChildren(mill_visual_ui.MillCutWidget):
             animation.shutdown()
         if w.centralWidget() is not None:
@@ -270,8 +235,11 @@ class _ShutdownController(QObject):
 
     def _pools(self):
         w=self.window
-        return [pool for pool in (w._live_controller.pool,
-                getattr(w,'_sim_pool',None), getattr(w,'_chart_pool',None))
+        database=getattr(w,'database',None)
+        return [pool for pool in (w._live_controller.pool, w._report_pool,
+                getattr(w,'_sim_pool',None), getattr(w,'_chart_pool',None),
+                database.pool if database is not None else None,
+                database.stage_pool if database is not None else None)
                 if pool is not None]
 
     def _idle(self):
@@ -316,28 +284,9 @@ def install(MillWindow):
     original_schedule=MillWindow.schedule
     previous_calculate=MillWindow.calculate
     previous_close=MillWindow.closeEvent
-    previous_plot=workspace_ui._overview_plot
-
-    def plot_overview(window,result):
-        cached=getattr(window,'_overview_cached',None)
-        if cached is not None and getattr(window,'_overview_cached_version',None)==window._live_controller.version:
-            result=cached
-        return previous_plot(window,result)
-
-    # Avoid restoring the simulation horizon from the Overview cursor.
-    workspace_ui._overview_plot=plot_overview
-    operator_workflow_ui.HelpAnimationWidget=mill_visual_ui.HelpAnimationWidget
-    operator_workflow_ui.HTML_HELP += '''<h3>Движение загрузки по данным веб-прототипа</h3>
-    <p>Первая камера работает преимущественно за счёт ударного дробления падающими шарами
-    (катарктирование), вторая — за счёт каскадного перекатывания и истирания.
-    Межкамерная перегородка удерживает мелющие тела, но пропускает материал;
-    на выходе находится более тонкая фракция. Визуализация контактов 2D не заменяет
-    инженерную калибровку кинетики помола и промышленный расчёт DEM.</p>'''
 
     def build(window):
         original_build(window)
-        window._overview_cached=None
-        window._overview_cached_version=-1
         mill_visual_ui.set_source(window)
         # Blank planned-unloading sidebar duplicates the actual journal.
         remove=getattr(window,'_workspace_removal_table',None)
@@ -348,44 +297,21 @@ def install(MillWindow):
                 for label in parent.findChildren(QLabel):
                     if 'Плановые выгрузки (из симуляции)' in label.text():
                         label.hide()
-        # Overview controls its OWN calculation horizon, independent from
-        # Simulation days*hours and the plot's selected-hour cursor.
-        top=window.right.tabs.widget(0)
-        options=QGroupBox('Период расчёта обзора')
-        form=QFormLayout(options)
-        window.overview_hours=QDoubleSpinBox()
-        window.overview_hours.setRange(.5,10000.)
-        window.overview_hours.setSingleStep(1.)
-        window.overview_hours.setDecimals(1)
-        window.overview_hours.setValue(40.)
-        window.overview_hours.setSuffix(' ч')
-        window.overview_hours.setSizePolicy(QSizePolicy.Policy.Expanding,
-                                             QSizePolicy.Policy.Fixed)
-        form.addRow('Наработка для графиков:',window.overview_hours)
-        window.overview_hours_note=QLabel(
-            'Часы здесь задают период расчёта. Ползунок под графиком — только час просмотра.')
-        window.overview_hours_note.setWordWrap(True)
-        form.addRow(window.overview_hours_note)
-        layout=top.layout()
-        plot_index=layout.indexOf(window.overview_plot)
-        layout.insertWidget(plot_index+1 if plot_index>=0 else layout.count(), options)
         window._wheel_guard=WheelGuard(window)
         window.installEventFilter(window._wheel_guard)
-        from PySide6.QtWidgets import QApplication
         app=QApplication.instance()
         if app:
             app.installEventFilter(window._wheel_guard)
         window._live_controller=PreviewController(window)
         window._sim_signals=_WorkerSignals(window._sim_signals,
             ('completed','failed','progress','charts_ready','charts_failed'))
+        window._report_signals = _WorkerSignals(window._report_signals, ('saved', 'failed'))
         window._shutting_down=False
         window._shutdown_controller=_ShutdownController(window)
-        window._segment_continue.toggled.connect(lambda *_:window._live_controller.mark())
+        window._segment_continue.toggled.connect(window.schedule)
         # Old auto timer may have been set to 130ms. New calculate()
         # uses background processes, and the debounce prevents flooding.
         window._timer.setInterval(1000)
-        if hasattr(window,'_sim_timer'):
-            window._sim_timer.stop()
         window._live_controller.mark()
 
     def schedule(window,*args):
@@ -395,16 +321,16 @@ def install(MillWindow):
             return original_schedule(window,*args)
         if getattr(window,'_loading',False):
             return
-        # We intentionally do NOT call original_schedule: it queues an
-        # expensive full correction search for every slider tick.
-        if hasattr(window,'_sim_timer'):
-            window._sim_timer.stop()
+        cancel_simulation(window)
         if hasattr(window,'_chart_pool'):
             window._chart_pool.clear()
         if hasattr(window,'_sim_generation'):
             window._sim_generation+=1
             window._sim_dirty=True
             window._sim_running=False
+            window._sim_auto_pending=True
+            window.sim_record.setEnabled(False)
+            window.sim_run_btn.setEnabled(False)
             if hasattr(window,'sim_apply'):
                 window.sim_apply.setEnabled(False)
         if hasattr(window,'_workspace_ready'):
@@ -417,8 +343,7 @@ def install(MillWindow):
             window._workspace_recommendation_apply.setEnabled(False)
         workspace_ui.invalidate_recommendations(window)
         window._live_controller.mark()
-        window.statusBar().showMessage(
-            'Изменены параметры — рассчитываю графики по нескольким ядрам…')
+        window.statusBar().showMessage('Изменены параметры. Ожидается текущий расчёт.')
 
     def calculate(window,quiet=False):
         if getattr(window,'_shutting_down',False):
@@ -429,10 +354,13 @@ def install(MillWindow):
             return
         window._timer.stop()
         window._live_controller.timer.stop()
-        window._live_controller.submit('preview')
-        window._live_controller.overview_timer.stop()
+        window._live_controller.submit()
 
     def close(window,event):
+        database=getattr(window,'database',None)
+        if database is not None and not database.ready_to_close():
+            event.ignore()
+            return
         controller=getattr(window,'_shutdown_controller',None)
         if controller is not None and not controller.request_close():
             event.ignore()

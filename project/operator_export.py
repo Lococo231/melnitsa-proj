@@ -6,7 +6,20 @@ required by the project), so a frozen executable does not need openpyxl.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+CELL_TEXT_LIMIT = 32767
+
+
+@contextmanager
+def atomic_output(path: Path):
+    """Публикует готовый файл, сохраняя предыдущий при ошибке записи."""
+    with TemporaryDirectory(dir=path.parent) as folder:
+        output = Path(folder) / path.name
+        yield output
+        output.replace(path)
 
 
 def _as_text(value):
@@ -17,6 +30,17 @@ def _as_text(value):
     return str(value)
 
 
+def _config_rows(config):
+    for name, value in config.items():
+        text = _as_text(value)
+        if len(text) <= CELL_TEXT_LIMIT:
+            yield {'Параметр': name, 'Значение': text}
+        else:
+            for index, start in enumerate(range(0, len(text), CELL_TEXT_LIMIT), 1):
+                yield {'Параметр': f'{name} (часть {index})',
+                       'Значение': text[start:start + CELL_TEXT_LIMIT]}
+
+
 def save_selected_export(payload: dict, path: str | Path) -> None:
     """Save selected sections, not unrelated app data, to a path ending in .json/.xlsx.
 
@@ -25,12 +49,18 @@ def save_selected_export(payload: dict, path: str | Path) -> None:
     the snapshot sheet; the JSON export preserves their complete structure.
     """
     path = Path(path)
-    if path.suffix.lower() == '.json':
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str),
-                        encoding='utf-8')
-        return
-    if path.suffix.lower() != '.xlsx':
+    suffix = path.suffix.lower()
+    if suffix not in ('.json', '.xlsx'):
         raise ValueError('Поддерживается экспорт только в .xlsx и .json')
+    with atomic_output(path) as output:
+        if suffix == '.json':
+            output.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+                              encoding='utf-8')
+        else:
+            _write_xlsx(payload, output)
+
+
+def _write_xlsx(payload, path):
     import xlsxwriter
 
     wb = xlsxwriter.Workbook(str(path), {'strings_to_formulas': False,
@@ -44,7 +74,10 @@ def save_selected_export(payload: dict, path: str | Path) -> None:
             ws.write_number(row, col, value, fmt)
         else:
             # Never interpret strings beginning with =, +, @ as formulae.
-            ws.write_string(row, col, _as_text(value)[:32767], fmt)
+            text = _as_text(value)
+            if len(text) > CELL_TEXT_LIMIT:
+                raise ValueError('Значение превышает предел ячейки Excel. Для полной выгрузки выберите JSON.')
+            ws.write_string(row, col, text, fmt)
 
     def sheet_for(name):
         ws = wb.add_worksheet(name[:31])
@@ -72,6 +105,9 @@ def save_selected_export(payload: dict, path: str | Path) -> None:
         put(ws, 0, 1, payload.get('created_at', ''))
         put(ws, 1, 0, 'Разделы', heading)
         put(ws, 1, 1, ', '.join(payload.get('selected', [])))
+        if 'journal_title' in payload:
+            put(ws, 2, 0, 'Архивная серия', heading)
+            put(ws, 2, 1, payload['journal_title'])
         if 'segments' in payload:
             write_rows('Журнал симуляций', payload['segments'])
         for key, title in (
@@ -88,15 +124,9 @@ def save_selected_export(payload: dict, path: str | Path) -> None:
             for key, rows in payload['journal_tables'].items():
                 write_rows(f'Журнал {key}', rows)
         if 'current_config' in payload:
-            write_rows('Текущая конфигурация', [
-                {'Параметр': name, 'Значение': _as_text(value)}
-                for name, value in payload['current_config'].items()
-            ])
+            write_rows('Текущая конфигурация', list(_config_rows(payload['current_config'])))
         if 'segment_details' in payload:
             for segment in payload['segment_details']:
-                write_rows(f'Симуляция {segment["index"]}', [
-                    {'Параметр': k, 'Значение': _as_text(v)}
-                    for k, v in segment.get('snapshot', {}).items()
-                ])
+                write_rows(f'Симуляция {segment["index"]}', list(_config_rows(segment.get('snapshot', {}))))
     finally:
         wb.close()

@@ -237,7 +237,8 @@ def _prepare_responsive_widgets(window):
     if isinstance(splitter, QSplitter):
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 2)
-        splitter.setOpaqueResize(True)
+        # Wait until the handle is released before laying out both full panels.
+        splitter.setOpaqueResize(False)
     # Remove the 345-px hard minimum set by the previous staged-tab update.
     for page in (left,right,left.tabs,right.tabs,left.picker,right.picker):
         page.setMinimumWidth(0)
@@ -257,7 +258,7 @@ def _prepare_responsive_widgets(window):
                         page.widget().setMinimumWidth(0)
                         page.widget().setSizePolicy(
                             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-    for panel in (window.sim_plot,window.overview_plot,
+    for panel in (window._segment_plot,window.overview_plot,
                   window.fraction_plot,window.history_plot):
         panel.setMinimumWidth(0)
         panel.setSizePolicy(QSizePolicy.Policy.Ignored,
@@ -337,7 +338,7 @@ def install(MillWindow):
         window._fraction_requested = None
         window._adaptive_layout_timer = QTimer(window)
         window._adaptive_layout_timer.setSingleShot(True)
-        window._adaptive_layout_timer.setInterval(50)
+        window._adaptive_layout_timer.setInterval(140)
         window._adaptive_layout_timer.timeout.connect(lambda:_reflow_forms(window))
         window._fraction_resize_timer = QTimer(window)
         window._fraction_resize_timer.setSingleShot(True)

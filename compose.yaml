@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: melnitsa
+      POSTGRES_PASSWORD: ${MELNITSA_POSTGRES_PASSWORD:?Set MELNITSA_POSTGRES_PASSWORD}
+    ports:
+      - '127.0.0.1:5433:5432'
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_postgres.sql:/docker-entrypoint-initdb.d/init_postgres.sql:ro
+    restart: unless-stopped
+
+volumes:
+  postgres_data:

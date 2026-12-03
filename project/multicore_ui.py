@@ -7,47 +7,13 @@ Qt-поток только показывает готовые PNG и обнов
 from __future__ import annotations
 
 from copy import deepcopy
-from PySide6.QtCore import QObject, Qt, QRunnable, Signal, QTimer, QThreadPool
+from PySide6.QtCore import Qt, QRunnable, QThreadPool
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QApplication, QLabel, QMessageBox, QSizePolicy,
                                QVBoxLayout, QWidget)
 
-import workflow_ui
 import timeline_ui
-from operation_timeline import simulate_operation_timeline, operation_day
 from multicore_render import render_timeline_images
-
-
-class MultiSignals(QObject):
-    completed = Signal(int, object)
-    failed = Signal(int, str)
-    progress = Signal(int, str, object)
-    charts_ready = Signal(int, str, object)
-    charts_failed = Signal(int, str, str)
-
-
-class MultiJob(QRunnable):
-    """Один QRunnable управляет процессами с ядрами поиска и рендеринга."""
-
-    def __init__(self, number, cfg, signals):
-        super().__init__()
-        self.number = number
-        self.cfg = cfg
-        self.signals = signals
-
-    def run(self):
-        try:
-            result = simulate_operation_timeline(
-                self.cfg, optimize=True, observations=90,
-                parallel=True, max_actions=3,
-                progress_callback=lambda stage,info:
-                    self.signals.progress.emit(self.number,stage,info))
-            # Временные графики строятся по выбранному показателю в журнале.
-            self.signals.completed.emit(self.number, result)
-        except Exception as exc:
-            self.signals.failed.emit(self.number, str(exc))
-
-
 
 
 class DeferredChartJob(QRunnable):
@@ -164,69 +130,16 @@ def _fallback_panel(panel,draw):
     draw()
 
 
-def _status(window,result):
-    bad=result.get('first_bad')
-    msg=(f"Работа {result['days']} дней × {result['hours_per_day']:g} ч = "
-         f"{result['hours']:g} ч наработки.\n")
-    if bad:
-        msg+=('Первое отклонение: '+operation_day(bad['hour'],result['hours_per_day'])+
-              '; '+', '.join(bad['violations'])+'.\n')
-    msg+=result['status']
-    actions=result.get('actions',[]) or ([] if result.get('action') is None else [result['action']])
-    if actions:
-        msg+='\nПредложенный план:'
-        for a in actions:
-            what='догрузить' if a['direction']=='add' else 'выгрузить'
-            r=a['target']
-            msg+=(f"\n• {what} {a['pieces']} шт ({a['tons']:.4f} т), "
-                  f"камера {r['chamber']}, {r['type']} Ø{r['diameter_mm']:g} мм, "
-                  f"на часу {a['hour']:g}.")
-        msg+=(f"\nВ норме после вмешательства: {actions[0]['valid_hours']:g} ч "
-              '(по контрольным точкам).')
-    msg+=(f"\nПроверено {result.get('evaluated',0)} сценариев; "
-          f"процессов поиска: {result.get('parallel_workers',1)}, "
-          f"процессов отрисовки: {result.get('plot_workers',1)}.")
-    if result.get('parallel_warning') or result.get('plot_warning'):
-        msg+='\nПредупреждение ускорения: '+str(result.get('parallel_warning') or result.get('plot_warning'))
-    msg+='\nБлейн и выпуск расчётные; параметры транспорта и засорения требуют заводской калибровки. Проверить решение с технологом.'
-    window.sim_status.setText(msg)
-    window.sim_status.setStyleSheet('color:#ff8585' if bad and not actions else 'color:#8ddfc5')
-    window.sim_apply.setText('Внести план')
-    window.sim_apply.setEnabled(bool(actions))
-    if actions:
-        table=[]
-        for a in actions:
-            r=a['target']
-            table.append({'Час':a['hour'],
-                          'День / час':operation_day(a['hour'],result['hours_per_day']),
-                          'Операция':'Догрузка' if a['direction']=='add' else 'Выгрузка',
-                          'Камера':r['chamber'],'Фракция':f"{r['type']} Ø{r['diameter_mm']:g}",
-                          'Материал':r['material'],'Количество, шт':a['pieces'],
-                          'Масса, т':a['tons']})
-    else:
-        table=[{'Состояние':'Коррекция не требуется' if not bad
-                else 'Подходящая комбинация не найдена или нарушение Q'}]
-    window._populate_result(window.sim_table,table,list(table[0]))
-
-
 def install(MillWindow):
     if getattr(MillWindow,'_multicore_installed',False):
         return
     MillWindow._multicore_installed=True
-    # Имена SimJob/SimSignals разрешаются поздно из глобальной области workflow_ui.
-    workflow_ui.SimJob=MultiJob
-    workflow_ui.SimSignals=MultiSignals
-    original_sim=workflow_ui._sim_plot
     original_history=timeline_ui._timeline_history_plot
     original_fraction=timeline_ui._dynamic_fraction_plot
     original_forecast=timeline_ui._dynamic_forecast_plot
     previous_build=MillWindow._build
     previous_schedule=MillWindow.schedule
     previous_draw_fractions=MillWindow._draw_fractions
-
-    def plot_sim(window,result):
-        if not _show_png_set(window.sim_plot,result,'sim',4):
-            _fallback_panel(window.sim_plot,lambda:original_sim(window,result))
 
     def plot_history(window,result):
         if not _show_png_set(window.history_plot,result,'history',3):
@@ -271,9 +184,6 @@ def install(MillWindow):
             window._chart_pool.start(DeferredChartJob(
                 window._sim_generation,group,result,window._sim_signals))
 
-    workflow_ui._sim_plot=plot_sim
-    workflow_ui._render_summary=_status
-    timeline_ui._timeline_sim_plot=plot_sim
     timeline_ui._timeline_history_plot=plot_history
     timeline_ui._dynamic_fraction_plot=plot_fraction
     timeline_ui._dynamic_forecast_plot=plot_forecast
@@ -295,8 +205,7 @@ def install(MillWindow):
         names={'baseline':'Начальная траектория рассчитана; подбор комбинаций…',
                'singles':'Проверены одиночные операции',
                'pairs':'Проверены пары операций',
-               'triples':'Проверены тройные комбинации',
-               'render':'Графики строятся параллельно в фоновых процессах…'}
+               'triples':'Проверены тройные комбинации'}
         message=names.get(stage,stage)
         if isinstance(data,dict) and 'evaluated' in data:
             message+=f" — {data['evaluated']} проверено, {data.get('workers',1)} процессов"

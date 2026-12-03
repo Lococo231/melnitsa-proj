@@ -11,9 +11,6 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, QObject, QRunnable, QTimer
 
 import multicore_ui
-import workspace_ui
-import workflow_ui
-import timeline_ui
 from multicore_render import render_timeline_images
 
 # Meaningful change threshold, so resizing a splitter does not start dozens
@@ -73,8 +70,18 @@ class ResizeObserver(QObject):
         if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
             owner = self.owner
             if getattr(owner, '_all_graphs_ready', False):
-                # Keep one debounced layout observation; QtAgg already
-                # handles its own canvas resizeEvent in the GUI thread.
+                if event.type() == QEvent.Type.Resize and hasattr(widget, 'canvas'):
+                    canvas = widget.canvas
+                    if canvas.isVisible():
+                        if canvas.updatesEnabled():
+                            canvas.setUpdatesEnabled(False)
+                            owner._resize_paused_canvases.append(canvas)
+                        overlay = getattr(widget, '_resize_overlay', None)
+                        if overlay is not None:
+                            overlay.setGeometry(widget._plot_layers.rect())
+                            overlay.show()
+                            overlay.raise_()
+                    owner._canvas_resume_timer.start()
                 owner._all_graphs_resize_timer.start()
         return False
 
@@ -96,7 +103,6 @@ def install(MillWindow):
     previous_build = MillWindow._build
     previous_schedule = MillWindow.schedule
     previous_png_set = multicore_ui._show_png_set
-    previous_sim = workspace_ui._one_sim_chart
 
     def request(window, group: str, panel, count: int, result):
         """Render one visible group only, at the current display dimensions."""
@@ -122,13 +128,6 @@ def install(MillWindow):
         window._chart_pool.start(RenderJob(
             generation, token, group, result, size, window._sim_signals))
 
-    def sim_chart(window, result):
-        previous_sim(window, result)
-        if getattr(window, '_all_graphs_ready', False):
-            key = window._workspace_chart_picker.currentData()
-            if key:
-                request(window, str(key), window.sim_plot, 1, result)
-
     def show_png(panel, result, group, parts):
         shown = previous_png_set(panel, result, group, parts)
         if shown and group in ('history', 'forecast'):
@@ -137,12 +136,6 @@ def install(MillWindow):
                 request(owner, group, panel, parts, result)
         return shown
 
-    # The workspace module dynamically references _one_sim_chart on initial
-    # completion and selection changes. This updates every call site, while
-    # preserving old plot behavior when a worker has not finished.
-    workspace_ui._one_sim_chart = sim_chart
-    workflow_ui._sim_plot = sim_chart
-    timeline_ui._timeline_sim_plot = sim_chart
     multicore_ui._show_png_set = show_png
 
     def resized(window):
@@ -150,9 +143,7 @@ def install(MillWindow):
         if result is None:
             return
         outer = window.right.tabs.currentIndex()
-        if outer == window.sim_tab_index and window.sim_plot.isVisible():
-            sim_chart(window, result)
-        elif outer == window.history_index and window.history_plot.isVisible():
+        if outer == window.history_index and window.history_plot.isVisible():
             show_png(window.history_plot, _result(window, 'history'), 'history', 3)
         elif outer == 2 and window.fraction_plot.isVisible():
             stages = getattr(window, '_media_stages', None)
@@ -167,11 +158,22 @@ def install(MillWindow):
         """QtAgg already scales by devicePixelRatioF; refresh the vector canvas."""
         panels = (window.overview_plot, window.quality_plot,
                   window.start_plot, window.fraction_plot,
-                  window.history_plot, window.sim_plot)
+                  window.history_plot, window._segment_plot)
         for panel in panels:
             canvas = panel.canvas
             if canvas.isVisible() and canvas.width() > 10 and canvas.height() > 10:
                 canvas.draw_idle()
+
+    def resume_canvases(window):
+        canvases, window._resize_paused_canvases = window._resize_paused_canvases, []
+        for canvas in canvases:
+            try:
+                canvas.setUpdatesEnabled(True)
+                if canvas.isVisible():
+                    canvas.draw_idle()
+            except RuntimeError:
+                # The plot may have been destroyed while a nested dialog closed.
+                continue
 
     def on_ready(window, generation, tag, data):
         if not tag.startswith('adaptive:'):
@@ -199,22 +201,15 @@ def install(MillWindow):
         def show_ready():
             if generation != window._sim_generation:
                 return
-            if group.startswith('sim'):
-                if (window.right.tabs.currentIndex() == window.sim_tab_index and
-                        window._workspace_chart_picker.currentData() == group):
-                    window._render_active()
-            elif group == 'history' and window.right.tabs.currentIndex() == window.history_index:
+            if group == 'history' and window.right.tabs.currentIndex() == window.history_index:
                 window._render_active()
             elif group == 'forecast' and window.right.tabs.currentIndex() == 6:
                 window._render_active()
             # If the latest panel dimensions changed while the background task
             # ran, schedule only one follow-up render after layout settles.
-            panel = (window.sim_plot if group.startswith('sim') else
-                     window.history_plot if group == 'history' else
-                     window.forecast_plot if group == 'forecast' else None)
+            panel = window.history_plot if group == 'history' else window.forecast_plot
             if panel is not None and panel.isVisible() and changed_size(
-                    queued[1], display_size(panel, 3 if group == 'history' else
-                                              2 if group == 'forecast' else 1)):
+                    queued[1], display_size(panel, 3 if group == 'history' else 2)):
                 window._all_graphs_resize_timer.start()
         QTimer.singleShot(0, show_ready)
 
@@ -236,6 +231,11 @@ def install(MillWindow):
         window._all_graphs_pending = {}
         window._all_graphs_sizes = {}
         window._all_graphs_cache_generation = -1
+        window._resize_paused_canvases = []
+        window._canvas_resume_timer = QTimer(window)
+        window._canvas_resume_timer.setSingleShot(True)
+        window._canvas_resume_timer.setInterval(180)
+        window._canvas_resume_timer.timeout.connect(lambda: resume_canvases(window))
         window._all_graphs_resize_timer = QTimer(window)
         window._all_graphs_resize_timer.setSingleShot(True)
         window._all_graphs_resize_timer.setInterval(RESIZE_DELAY_MS)
@@ -245,7 +245,7 @@ def install(MillWindow):
         window._native_graphs_resize_timer.setInterval(100)
         window._native_graphs_resize_timer.timeout.connect(lambda: native_draw(window))
         window._all_graphs_observer = ResizeObserver(window)
-        panels = (window.sim_plot, window.overview_plot, window.quality_plot,
+        panels = (window._segment_plot, window.overview_plot, window.quality_plot,
                   window.start_plot, window.fraction_plot, window.history_plot,
                   window._master_splitter, window.left, window.right)
         for panel in panels:

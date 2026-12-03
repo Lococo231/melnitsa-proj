@@ -43,7 +43,7 @@ def current_parameters() -> dict[str, Any]:
         window = _SOURCE()
         if window is not None:
             try:
-                return window.collect_config()
+                return window.collect_config(check_schedule_horizon=False)
             except Exception:
                 pass
     return {
@@ -77,11 +77,8 @@ class AnimationThread(threading.Thread):
     def _build_models(self) -> None:
         params = self._params
         mill = params['mills'][0]
-        lengths = [float(c.get('length_m', 6.0)) for c in mill.get('chambers', [])]
-        if not lengths:
-            lengths = [6.3, 6.6]
-        while len(lengths) < 2:
-            lengths.append(lengths[-1])
+        chambers = mill['chambers']
+        lengths = [float(ch['length_m']) for ch in chambers]
         self.rpm = float(mill.get('rpm', 16.0))
         self.diameter = float(mill.get('diameter_m', 4.0))
         media = []
@@ -112,8 +109,8 @@ class AnimationThread(threading.Thread):
                 pass
 
     def snapshot(self) -> Snapshot:
-        with self._lock:
-            return self._snapshot
+        # Поток публикует кадр целиком и больше его не изменяет.
+        return self._snapshot
 
     def pause(self, value: bool) -> None:
         if value:
@@ -254,10 +251,13 @@ class MillCutWidget(QWidget):
 
     def _cross(self, painter: QPainter, rect: QRectF, snap: Snapshot):
         data = snap.payload
-        size = min(rect.width() * 0.70, rect.height() * 0.90)
-        rad = size * 0.47
-        cx = rect.center().x() - 0.10 * rect.width()
-        cy = rect.center().y() + 10
+        painter.setFont(self._font_small)
+        footer = 3 * painter.fontMetrics().lineSpacing() + 12
+        diagram = rect.adjusted(0, 0, 0, -footer)
+        left_width = diagram.width() * .66
+        rad = min(left_width - 24, diagram.height() - 24) / 2
+        cx = diagram.left() + left_width / 2
+        cy = diagram.center().y()
         painter.setBrush(QBrush(QColor('#17364a')))
         painter.setPen(QPen(QColor('#e6ae54'), max(3.0, rad * 0.026)))
         painter.drawEllipse(QRectF(cx - rad, cy - rad, 2 * rad, 2 * rad))
@@ -275,9 +275,9 @@ class MillCutWidget(QWidget):
                          max(1.5, r0 * rad), _color(int(grade)), shaded=False)
         for x, y, r0 in data.get('balls', []):
             self._circle(painter, cx + x * rad, cy + y * rad,
-                         max(4.0, r0 * rad), QColor('#8fa5b0'))
+                         r0 * rad, QColor('#8fa5b0'))
         info_x = cx + rad + 18
-        width = max(150, rect.right() - info_x - 12)
+        width = rect.right() - info_x - 12
         painter.setFont(self._font_title)
         ratio = 100.0 * float(data.get('rpm', 0.0)) / max(0.01, float(data.get('critical', 1.0)))
         self._draw_wrapped(
@@ -297,17 +297,24 @@ class MillCutWidget(QWidget):
             color='#b5c9d6')
         self._draw_wrapped(
             painter,
-            QRectF(rect.left() + 12, rect.bottom() - 38, rect.width() - 24, 28),
+            QRectF(rect.left() + 12, diagram.bottom() + 4, rect.width() - 24, footer - 8),
             'Поперечный разрез: каскадно-катарктирующее движение мелющих тел. Демонстрационная 2D модель.',
             color='#6d94aa', align=Qt.AlignmentFlag.AlignHCenter)
 
     def _length(self, painter: QPainter, rect: QRectF, snap: Snapshot):
         d = snap.payload
+        painter.setFont(self._font_small)
+        footer = 3 * painter.fontMetrics().lineSpacing() + 12
+        painter.setFont(self._font_title)
+        heading = 2 * painter.fontMetrics().lineSpacing() + 10
+        heading_y = rect.top() + 12
         x = rect.left() + 58
-        y = rect.top() + 64
+        y = heading_y + heading + 8
         width = rect.width() - 126
-        height = max(160.0, rect.height() - 120)
-        split = x + width * float(d.get('split', 0.48))
+        height = rect.bottom() - y - footer
+        fraction = float(d.get('split', self._worker.axial.split))
+        split = x + width * fraction
+        has_diaphragm = fraction < 1.
         shell = QRectF(x, y, width, height)
         ymid = y + height * 0.50
 
@@ -326,12 +333,13 @@ class MillCutWidget(QWidget):
         painter.drawPolygon(discharge)
 
         # Chamber separator / diaphragm.
-        painter.setPen(QPen(QColor('#dfb26f'), 4))
-        painter.drawLine(int(split), int(y + 2), int(split), int(y + height - 2))
-        painter.setPen(QPen(QColor('#7bb4bd'), 2))
-        for i in range(8):
-            yy = y + 12 + i * (height - 24) / 7
-            painter.drawLine(int(split - 5), int(yy), int(split + 5), int(yy))
+        if has_diaphragm:
+            painter.setPen(QPen(QColor('#dfb26f'), 4))
+            painter.drawLine(int(split), int(y + 2), int(split), int(y + height - 2))
+            painter.setPen(QPen(QColor('#7bb4bd'), 2))
+            for i in range(8):
+                yy = y + 12 + i * (height - 24) / 7
+                painter.drawLine(int(split - 5), int(yy), int(split + 5), int(yy))
 
         # Charge bed polygons: chamber 1 higher shoulder, chamber 2 more stable fine bed.
         painter.setPen(QPen(QColor('#38586d'), 1.0))
@@ -346,26 +354,27 @@ class MillCutWidget(QWidget):
             QPointF(split - 4, y + height - 4), QPointF(x + 4, y + height - 4),
         ])
         painter.drawPolygon(ch1)
-        painter.setBrush(QColor('#2d4456'))
-        ch2 = QPolygonF([
-            QPointF(split + 4, ymid + height * 0.24),
-            QPointF(split + (x + width - split) * 0.20, ymid + height * 0.14),
-            QPointF(split + (x + width - split) * 0.46, ymid + height * 0.10),
-            QPointF(split + (x + width - split) * 0.78, ymid + height * 0.16),
-            QPointF(x + width - 4, ymid + height * 0.25),
-            QPointF(x + width - 4, y + height - 4), QPointF(split + 4, y + height - 4),
-        ])
-        painter.drawPolygon(ch2)
+        if has_diaphragm:
+            painter.setBrush(QColor('#2d4456'))
+            ch2 = QPolygonF([
+                QPointF(split + 4, ymid + height * 0.24),
+                QPointF(split + (x + width - split) * 0.20, ymid + height * 0.14),
+                QPointF(split + (x + width - split) * 0.46, ymid + height * 0.10),
+                QPointF(split + (x + width - split) * 0.78, ymid + height * 0.16),
+                QPointF(x + width - 4, ymid + height * 0.25),
+                QPointF(x + width - 4, y + height - 4), QPointF(split + 4, y + height - 4),
+            ])
+            painter.drawPolygon(ch2)
 
         # Ball charge layouts.
         for xn, yn, rn in d.get('media_ch1', []):
             xx = x + xn * (split - x)
             yy = ymid + (yn - 0.5) * height * 0.62
-            self._circle(painter, xx, yy, rn * height, QColor('#8ba5b4'))
+            self._circle(painter, xx, yy, rn * min(.8 * height, split - x), QColor('#8ba5b4'))
         for xn, yn, rn in d.get('media_ch2', []):
             xx = split + xn * (x + width - split)
             yy = ymid + (yn - 0.5) * height * 0.62
-            self._circle(painter, xx, yy, rn * height, QColor('#81a7a2'))
+            self._circle(painter, xx, yy, rn * min(.8 * height, x + width - split), QColor('#81a7a2'))
 
         # Axial stream of clinker/cement particles.
         for pxn, pyn, grade, chamber in d.get('particles', []):
@@ -381,24 +390,32 @@ class MillCutWidget(QWidget):
         painter.setPen(QPen(QColor('#68d8cf'), 2.2))
         painter.drawLine(int(x - 34), int(ymid - 10), int(x - 2), int(ymid - 10))
         painter.drawLine(int(x + width + 4), int(ymid + 8), int(x + width + 38), int(ymid + 8))
-        painter.drawLine(int(split - 24), int(y + 18), int(split - 4), int(y + 18))
-        painter.drawLine(int(split + 4), int(y + 18), int(split + 24), int(y + 18))
-        for ax in (x + 34, x + width * 0.42, split + 30, x + width - 70):
+        if has_diaphragm:
+            painter.drawLine(int(split - 24), int(y + 18), int(split - 4), int(y + 18))
+            painter.drawLine(int(split + 4), int(y + 18), int(split + 24), int(y + 18))
+        for ax in (x + 34, x + width * 0.42, x + width * 0.65, x + width - 70):
             painter.drawLine(int(ax), int(y + 10), int(ax + 14), int(y + 10))
 
-        painter.setFont(self._font_title)
-        self._draw_wrapped(painter, QRectF(x - 56, y - 36, 120, 30), 'Подача\nклинкера', '#d8e9f2')
-        self._draw_wrapped(painter, QRectF(x + 10, y + 7, (split - x) - 18, 30), 'Камера 1 - грубый помол', '#d8e9f2')
-        self._draw_wrapped(painter, QRectF(split + 10, y + 7, (x + width - split) - 18, 30), 'Камера 2 - тонкий помол', '#d8e9f2')
-        self._draw_wrapped(painter, QRectF(split - 52, y - 34, 108, 28), 'Перфорированная\nперегородка', '#c5d7e4', align=Qt.AlignmentFlag.AlignHCenter)
-        self._draw_wrapped(painter, QRectF(x + width - 42, y - 36, 118, 30), 'Выход\nцемента', '#d8e9f2', align=Qt.AlignmentFlag.AlignRight)
+        label_width = (rect.width() - 24) / 3
+        label_left = rect.left() + 12
+        self._draw_wrapped(painter, QRectF(label_left, heading_y, label_width, heading),
+                           'Подача\nклинкера', '#d8e9f2')
+        self._draw_wrapped(painter, QRectF(x + 10, y + 7, (split - x) - 18, 30),
+                           'Камера 1 - грубый помол' if has_diaphragm else 'Камера помола', '#d8e9f2')
+        if has_diaphragm:
+            self._draw_wrapped(painter, QRectF(split + 10, y + 7, (x + width - split) - 18, 30), 'Камера 2 - тонкий помол', '#d8e9f2')
+            self._draw_wrapped(painter, QRectF(label_left + label_width, heading_y, label_width, heading),
+                               'Перфорированная\nперегородка', '#c5d7e4', align=Qt.AlignmentFlag.AlignHCenter)
+        self._draw_wrapped(painter, QRectF(label_left + 2 * label_width, heading_y, label_width, heading),
+                           'Выход\nцемента', '#d8e9f2', align=Qt.AlignmentFlag.AlignRight)
 
         painter.setFont(self._font_small)
+        description = ('Крупные тела и ударное дробление в 1-й камере. Мелкая загрузка и истирание во 2-й.'
+                       if has_diaphragm else 'Движение загрузки и материала в одной камере.')
         self._draw_wrapped(
             painter,
-            QRectF(x, rect.bottom() - 38, width, 32),
-            f'Продольный разрез: крупные тела и ударное дробление в 1-й камере, '
-            f'мелкая загрузка и истирание во 2-й. Разгрузка частиц (схема): {int(d.get("discharge", 0))}.',
+            QRectF(rect.left() + 12, y + height + 8, rect.width() - 24, footer - 12),
+            f'{description} Счётчик разгрузки частиц: {int(d.get("discharge", 0))}.',
             color='#6d94aa', align=Qt.AlignmentFlag.AlignHCenter)
 
     def paintEvent(self, _event):
@@ -415,7 +432,7 @@ class MillCutWidget(QWidget):
 
 
 class HelpAnimationWidget(QWidget):
-    """Drop-in replacement for operator_workflow_ui.HelpAnimationWidget."""
+    """Разрез мельницы с управлением камерой и паузой."""
 
     def __init__(self, mode, parent=None):
         super().__init__(parent)

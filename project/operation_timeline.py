@@ -15,10 +15,11 @@ from concurrent.futures.process import BrokenProcessPool
 from multiprocessing import get_context
 import math
 import os
+from threading import Event
 
 from model import (MATERIALS, mass_kg, piece_count, initial_cohorts, cohort_mass,
                    chamber_info, throughput_at, quality_at, config_at_time,
-                   coefficient_at, canonical_hour)
+                   coefficient_at, canonical_hour, cement_transition_hours, validate)
 from production_planning import PROFILES, profile_name, assessments
 from shift_simulation import (_clock_grid, _wear_step, _install_manual,
                               _reference_weight, _candidates, _change_media,
@@ -72,18 +73,20 @@ def _range_label(bound: dict | None) -> str:
     return f'{lo:g}–{hi:g}'
 
 
-def _validate_events(cfg: dict, horizon: float) -> None:
+def _validate_events(cfg: dict, horizon: float, *, enforce_count_limits=True) -> None:
+    """Проверить и привести числовые поля событий в рабочей копии."""
     total = 0
     for name in ('cement_events', 'media_events', 'parameter_events'):
         rows = cfg.get(name, [])
-        if not isinstance(rows, list) or len(rows) > 200:
+        if not isinstance(rows, list) or (enforce_count_limits and len(rows) > 200):
             raise ValueError(f'{name}: требуется список не более 200 записей')
         total += len(rows)
         for event in rows:
             h = float(event['hour'])
             if not math.isfinite(h) or h < 0 or h > horizon:
                 raise ValueError(f'{name}: час изменения должен быть в пределах 0–{horizon:g}')
-    if total > 300:
+            event['hour'] = h
+    if enforce_count_limits and total > 300:
         raise ValueError('Слишком много изменений: максимум 300')
     for event in cfg.get('cement_events', []):
         if event['profile'] not in PROFILES:
@@ -96,18 +99,23 @@ def _validate_events(cfg: dict, horizon: float) -> None:
         _, _, low, high = PARAMETERS[key]
         if not math.isfinite(value) or not low <= value <= high:
             raise ValueError(f'{PARAMETERS[key][0]}: диапазон от {low} до {high}')
+        event['value'] = value
     for event in cfg.get('media_events', []):
         if event.get('direction') not in ('add', 'remove'):
             raise ValueError('Операция с мелющими телами: «добавить» или «выгрузить»')
         target = event.get('target') or {}
-        if int(target.get('chamber', -1)) not in range(1, len(cfg['mills'][0]['chambers'])+1):
+        chamber = int(target.get('chamber', -1))
+        if chamber not in range(1, len(cfg['mills'][0]['chambers'])+1):
             raise ValueError('Операция относится к несуществующей камере')
         if target.get('type') not in ('Шары', 'Цильпебс'):
             raise ValueError('Неизвестный тип мелющих тел')
         if target.get('material') not in MATERIALS:
             raise ValueError('Неизвестный материал мелющих тел')
-        if not (float(target.get('diameter_mm', 0)) > 0 and float(target.get('aspect', 0)) > 0):
+        diameter = float(target.get('diameter_mm', 0))
+        aspect = float(target.get('aspect', 0))
+        if not all(math.isfinite(x) and x > 0 for x in (diameter, aspect)):
             raise ValueError('Диаметр и L/D мелющего тела должны быть больше нуля')
+        target.update(chamber=chamber, diameter_mm=diameter, aspect=aspect)
         # Выгрузка в момент события округляется по фактической массе изношенных тел.
         tons = float(event.get('tons', 0))
         pieces = event.get('pieces')
@@ -117,6 +125,8 @@ def _validate_events(cfg: dict, horizon: float) -> None:
             raise ValueError('Количество мелющих тел должно быть положительным целым числом')
         if event['direction'] == 'add' and pieces is None and piece_count(target, tons) == 0:
             raise ValueError('Масса догрузки меньше массы, требуемой хотя бы для одного тела')
+        if 'tons' in event:
+            event['tons'] = tons
 
 
 def _set_parameter(cfg: dict, key: str, value: float) -> float:
@@ -157,18 +167,37 @@ def _runtime_quality_config(cfg: dict, hour: float) -> dict:
     return view
 
 
+def _cement_at(cfg: dict, hour: float) -> dict:
+    profile = profile_name(cfg)
+    transition = cfg.get('_cement_transition')
+    if transition is None or hour >= transition['end']:
+        return {'profile': profile, 'shares': {profile: 1.}, 'remaining_h': 0.}
+    remaining = transition['end'] - hour
+    weight = remaining / (transition['end'] - transition['start'])
+    shares = {name: part * weight for name, part in transition['shares'].items()}
+    shares[profile] = shares.get(profile, 0.) + (1. - weight)
+    return {'profile': profile, 'shares': shares, 'remaining_h': canonical_hour(remaining)}
+
+
 def _config_row(cfg: dict, cohorts: list[dict], hour: float, reference: float,
-                wear_cumulative_t: float, *, details=False) -> dict:
+                wear_cumulative_t: float, *, details=False, score_only=False) -> dict:
     q = quality_at(_runtime_quality_config(cfg, hour), cohorts, samples=2)
     speed = q['product_tph']
-    checks = assessments(cfg, q, speed)
-    profile = profile_name(cfg)
+    cement = _cement_at(cfg, hour)
+    steady_grade = cement['remaining_h'] == 0.
+    checks = assessments(cfg, q, speed, evaluate_grade=steady_grade)
+    profile = cement['profile']
     row = {'hour': hour, 'profile': profile, 'r008': float(q['r008']),
            'r0045': float(q['r0045']), 'blaine_proxy': float(q['blaine_proxy']),
-           'throughput': speed, 'media_mass_t': sum(cohort_mass(c) for c in cohorts) / 1000,
+           'throughput': speed, 'ok': all(r['ok'] for r in checks),
+           'cement_remaining_h': cement['remaining_h']}
+    if score_only:
+        return row
+    row.update({
+           'cement_shares': cement['shares'],
+           'media_mass_t': sum(cohort_mass(c) for c in cohorts) / 1000,
            'piece_count': sum(int(c['n']) for c in cohorts),
            'wear_cumulative_t': wear_cumulative_t,
-           'ok': all(r['ok'] for r in checks),
            'violations': [r['label'] for r in checks if not r['ok']],
            'rpm': float(cfg['mills'][0]['rpm']),
            'diameter_m': float(cfg['mills'][0]['diameter_m']),
@@ -178,9 +207,9 @@ def _config_row(cfg: dict, cohorts: list[dict], hour: float, reference: float,
            'material_hold_t':q['material_hold_t'],'retained_t':q['retained_t'],
            'actual_feed_tph':q['mill_feed_tph'],'screen_flow_tph':q['screen_flow_tph'],
            'charge_capacity_tph':q['charge_capacity_tph'],
-           'screen_capacity_tph':q['screen_capacity_tph'],'chamber_hold_t':q['chamber_hold_t']}
+           'screen_capacity_tph':q['screen_capacity_tph'],'chamber_hold_t':q['chamber_hold_t']})
     for key, _ in METRICS:
-        bounds = PROFILES[profile].get(key, {})
+        bounds = PROFILES[profile].get(key, {}) if steady_grade else {}
         row[key + '_minimum'] = bounds.get('min')
         row[key + '_maximum'] = bounds.get('max')
     # Для графика массы состава: одна кривая на номинальный размер/камеру.
@@ -215,6 +244,19 @@ def _config_row(cfg: dict, cohorts: list[dict], hour: float, reference: float,
     return row
 
 
+def _check_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError('Симуляция отменена')
+
+
+def simulation_cancel_event():
+    """Создаёт событие отмены, доступное дочерним процессам при spawn."""
+    try:
+        return get_context('spawn').Event()
+    except (OSError, ImportError, RuntimeError):
+        return Event()
+
+
 def _perform(cfg: dict, times: list[float], observed: set[float],
              reference: float, *, action: dict | None = None,
              actions: list[dict] | None = None,
@@ -222,7 +264,8 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
              runtime_states: dict | None = None,
              resume: tuple[dict, list[dict], float] | None = None,
              stop_at_first_failure: bool = False,
-             initial_state: dict | None = None) -> tuple[list[dict], dict, dict]:
+             initial_state: dict | None = None,
+             cancel_event=None) -> tuple[list[dict], dict, dict]:
     # Вторая траектория начинается непосредственно в точке коррекции.
     # Ранее выполненные события и износ уже содержатся в снапшоте.
     operating = deepcopy(cfg if resume is None else resume[0])
@@ -232,6 +275,29 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
     logs = {'cement_changes': [], 'media_changes': [], 'parameter_changes': []}
     wear_cumulative_t = 0. if resume is None else float(resume[2])
     produced_t=float(operating.get('_production_t',0.))
+    days_hours = float(operating.get('simulation_hours_per_day', 8))
+    transition_h = cement_transition_hours(operating)
+
+    def change_cement(profile, hour):
+        before = _cement_at(operating, hour)
+        if before['profile'] == profile:
+            return
+        end = canonical_hour(hour + transition_h)
+        operating['cement_profile'] = profile
+        operating['_cement_transition'] = {'start': hour, 'end': end, 'shares': before['shares']}
+        if stop_at_first_failure:
+            return
+        quality = quality_at(_runtime_quality_config(operating, hour), cohorts, samples=2)
+        for key, label in METRICS:
+            logs['cement_changes'].append({
+                'Час наработки': hour, 'День / час': operation_day(hour, days_hours),
+                'Показатель / сито': label,
+                'Марка до': before['profile'], 'Значение до': float(quality[key]),
+                'Цели до': _range_label(PROFILES[before['profile']].get(key)),
+                'Марка после': profile, 'Значение после': float(quality[key]),
+                'Цели после': _range_label(PROFILES[profile].get(key)),
+                'Переход, ч': end - hour})
+
     # События нового отрезка на нулевом часу выполняются, в отличие от resume поиска.
     if initial_state is not None:
         if resume is not None:
@@ -241,12 +307,19 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
         wear_cumulative_t=float(initial_state['wear_cumulative_t'])
         produced_t=float(initial_state['production_t'])
         operating['_production_t']=produced_t
+        cement = initial_state.get('cement_state')
+        if cement is not None:
+            selected = profile_name(operating)
+            operating['cement_profile'] = cement['profile']
+            operating['_cement_transition'] = {'start': 0., 'end': cement['remaining_h'],
+                                               'shares': cement['shares']}
+            change_cement(selected, 0.)
     recovery_until=times[0]+float(operating.get('reload_recovery_h',4.)) if times else 0.
     recovered=False
-    days_hours = float(operating.get('simulation_hours_per_day', 8))
     times = sorted({canonical_hour(t) for t in times})
     observed = {canonical_hour(t) for t in observed}
     for idx, now in enumerate(times):
+        _check_cancelled(cancel_event)
         if resume is None or idx > 0:
             manual = [entry for entry in operating.get('manual_reloads', [])
                       if _at_hour(entry) == now]
@@ -277,23 +350,8 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
                     'Переменная': PARAMETERS[key][0], 'Было': before,
                     'Стало': after, 'Единица': PARAMETERS[key][1]})
             for event in operating.get('cement_events', []):
-                if _at_hour(event) != now: continue
-                before = profile_name(operating)
-                after = event['profile']
-                # Смена марки сама по себе меняет ТРЕБОВАНИЯ, а не мгновенно
-                # фракционный состав цемента. Поэтому измеренное/модельное значение
-                # может совпадать до и после этой записи, и это не ошибка.
-                before_quality = quality_at(_runtime_quality_config(operating, now), cohorts, samples=2)
-                operating['cement_profile'] = after
-                after_quality = quality_at(_runtime_quality_config(operating, now), cohorts, samples=2)
-                for key, label in METRICS:
-                    logs['cement_changes'].append({
-                        'Час наработки': now, 'День / час': operation_day(now, days_hours),
-                        'Показатель / сито': label,
-                        'Марка до': before, 'Значение до': float(before_quality[key]),
-                        'Цели до': _range_label(PROFILES[before].get(key)),
-                        'Марка после': after, 'Значение после': float(after_quality[key]),
-                        'Цели после': _range_label(PROFILES[after].get(key))})
+                if _at_hour(event) == now:
+                    change_cement(event['profile'], now)
             for event in operating.get('media_events', []):
                 if _at_hour(event) != now: continue
                 target = event['target']
@@ -328,7 +386,8 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
         if now in observed or idx == 0 or idx == len(times)-1:
             from model import ensure_material_state
             ensure_material_state(operating,cohorts,now)
-            entry = _config_row(operating, cohorts, now, reference, wear_cumulative_t, details=capture_states)
+            entry = _config_row(operating, cohorts, now, reference, wear_cumulative_t,
+                                details=capture_states, score_only=stop_at_first_failure)
             entry['production_t']=produced_t
             records.append(entry)
             if capture_states:
@@ -353,10 +412,10 @@ _PROCESS_CONTEXT = None
 
 
 def _init_trial_worker(operating, cohorts, wear_t, times, observed,
-                       reference, start, end):
+                       reference, start, end, cancel_event):
     global _PROCESS_CONTEXT
     _PROCESS_CONTEXT = (operating, cohorts, wear_t, times, observed,
-                        reference, start, end)
+                        reference, start, end, cancel_event)
 
 
 def _violation_distance(row: dict, cfg: dict) -> float:
@@ -365,7 +424,7 @@ def _violation_distance(row: dict, cfg: dict) -> float:
     Значение используется ТОЛЬКО при отборе кандидатов, не как мера
     вероятности или физическая оценка качества.
     """
-    rules = PROFILES.get(row.get('profile'), {})
+    rules = PROFILES.get(row.get('profile'), {}) if not row.get('cement_remaining_h') else {}
     err = 0.0
     for key in ('r008', 'r0045', 'blaine_proxy'):
         bounds = rules.get(key)
@@ -384,11 +443,11 @@ def _violation_distance(row: dict, cfg: dict) -> float:
 
 def _evaluate_trial(indexed_actions, context):
     index, actions = indexed_actions
-    operating, cohorts, wear_t, times, observed, reference, start, end = context
+    operating, cohorts, wear_t, times, observed, reference, start, end, cancel_event = context
     try:
         records, _, _ = _perform(operating, times, observed, reference,
                                  actions=actions, resume=(operating, cohorts, wear_t),
-                                 stop_at_first_failure=True)
+                                 stop_at_first_failure=True, cancel_event=cancel_event)
     except (ValueError, ZeroDivisionError, ArithmeticError, OverflowError):
         return index, {'duration': 0., 'distance': float('inf'), 'error': True}
     if not records:
@@ -416,9 +475,9 @@ class _TrialExecutor:
     """
 
     def __init__(self, cfg, cohorts, wear_t, times, observed, reference,
-                 start, end, workers):
+                 start, end, workers, cancel_event):
         self.context = (cfg, cohorts, wear_t, times, observed,
-                        reference, start, end)
+                        reference, start, end, cancel_event)
         self.workers = max(1, workers)
         self.actual_workers = 1
         self.warning = None
@@ -441,6 +500,7 @@ class _TrialExecutor:
         return False
 
     def evaluate(self, combos):
+        _check_cancelled(self.context[-1])
         jobs = list(enumerate(combos))
         if self.pool is not None and len(jobs) >= 4:
             try:
@@ -448,6 +508,8 @@ class _TrialExecutor:
                                           chunksize=max(1, len(jobs)//(self.workers*5))))
                 self.actual_workers = self.workers
                 return results
+            except InterruptedError:
+                raise
             except (OSError, RuntimeError, BrokenProcessPool, EOFError) as exc:
                 self.warning = f'Параллельный запуск завершился ошибкой; применён последовательный режим: {exc}'
                 self.pool.shutdown(wait=True, cancel_futures=True)
@@ -542,10 +604,22 @@ def _emit(callback, stage, payload):
 PLAN_KEYS = ('manual_reloads','media_events','parameter_events','cement_events','throughput_schedule')
 
 
-def continuation_config(cfg: dict, previous: dict, previous_input: dict) -> dict:
-    """Продолжить базовую траекторию с новыми уставками, не повторяя старые строки."""
-    current=deepcopy(cfg)
-    state=deepcopy(previous['final_state'])
+def remove_consumed_outside_horizon(cfg: dict, state: dict) -> None:
+    for key in PLAN_KEYS:
+        consumed = list(state.get('consumed_plans', {}).get(key, []))
+        if not consumed or key not in cfg:
+            continue
+        retained = []
+        for row in cfg[key]:
+            if row in consumed:
+                consumed.remove(row)
+                if float(row['hour']) > cfg['horizon_h']:
+                    continue
+            retained.append(row)
+        cfg[key] = retained
+
+
+def check_continuation(current: dict, previous_input: dict) -> None:
     old_mill=previous_input['mills'][0]
     new_mill=current['mills'][0]
     geometry=lambda m:(m.get('name'),m['diaphragm_m'],
@@ -554,6 +628,28 @@ def continuation_config(cfg: dict, previous: dict, previous_input: dict) -> dict
         raise ValueError('Изменена мельница или осевая геометрия. Начните новую серию.')
     if current['media']!=previous_input['media']:
         raise ValueError('Начальная загрузка изменена. Для продолжения задайте догрузку/выгрузку в журнале или начните новую серию.')
+
+
+def saved_cement_state(segment: dict) -> dict:
+    result = segment['result']
+    state = result['final_state']
+    if 'cement_state' in state:
+        return state['cement_state']
+    rows = result.get('baseline') or []
+    profile = profile_name(segment['snapshot'])
+    if rows:
+        profile = profile_name({'cement_profile': rows[-1].get('profile') or profile})
+    return {'profile': profile, 'shares': {profile: 1.}, 'remaining_h': 0.}
+
+
+def continuation_config(cfg: dict, previous: dict, previous_input: dict) -> dict:
+    """Продолжить базовую траекторию с новыми уставками, не повторяя старые строки."""
+    check_continuation(cfg, previous_input)
+    current=deepcopy(cfg)
+    _validate_events(current, float('inf'), enforce_count_limits=False)
+    state=deepcopy(previous['final_state'])
+    if 'cement_state' not in state:
+        state['cement_state'] = saved_cement_state({'result': previous, 'snapshot': previous_input})
     # Учитываем кратность одинаковых строк и сохраняем только всё ещё видимые старые строки.
     old_plans=state.get('consumed_plans',{})
     retained={}
@@ -578,7 +674,7 @@ def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
                                 parallel: bool = True, max_workers: int | None = None,
                                 max_actions: int = 3, pair_limit: int = 120,
                                 triple_limit: int = 60,
-                                progress_callback=None) -> dict:
+                                progress_callback=None, cancel_event=None) -> dict:
     """Вычислить работу и выбрать лучшую среди проверенных комбинаций 1–3 операций.
 
     Качество считается в дискретных контрольных точках, а не непрерывно.
@@ -588,10 +684,15 @@ def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
     """
     if not 1 <= max_actions <= 3:
         raise ValueError('max_actions должен быть от 1 до 3')
+    _check_cancelled(cancel_event)
+    if isinstance(cancel_event, Event):
+        parallel = False
     cfg = deepcopy(cfg)
     initial_state=cfg.pop('_continuation',None)
     total = hours_of_operation(cfg)
     cfg['horizon_h'] = total
+    validate(cfg)
+    transition_h = cement_transition_hours(cfg)
     _validate_events(cfg, total)
     ticks, observed = _clock_grid(cfg, observations)
     for category in ('cement_events', 'media_events', 'parameter_events'):
@@ -599,23 +700,35 @@ def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
             t = _at_hour(event)
             ticks.append(t)
             observed.add(t)
+    ends = [canonical_hour(_at_hour(event) + transition_h) for event in cfg.get('cement_events', [])]
+    inherited = initial_state.get('cement_state') if initial_state is not None else None
+    if inherited is not None:
+        ends.append(inherited['remaining_h'] if inherited['profile'] == profile_name(cfg)
+                    else canonical_hour(transition_h))
+    for t in ends:
+        if 0 < t <= total:
+            ticks.append(t)
+            observed.add(t)
     ticks = sorted(set(ticks))
     reference = float(initial_state['reference_weight']) if initial_state is not None else _reference_weight(cfg)
     runtime_states = {}
     baseline, states, logs = _perform(cfg, ticks, observed, reference,
-                                     capture_states=True, runtime_states=runtime_states, initial_state=initial_state)
+                                     capture_states=True, runtime_states=runtime_states,
+                                     initial_state=initial_state, cancel_event=cancel_event)
     final_operating=runtime_states[baseline[-1]['hour']]
     old_plans=initial_state.get('consumed_plans',{}) if initial_state is not None else {}
     consumed={key:old_plans.get(key,[])+[r for r in cfg.get(key,[]) if 0<=float(r['hour'])<=total]
               for key in PLAN_KEYS}
     final_state=dict(cohorts=states[baseline[-1]['hour']], material_state=final_operating['_material_state'],
                      wear_cumulative_t=baseline[-1]['wear_cumulative_t'],production_t=baseline[-1]['production_t'],
-                     reference_weight=reference,consumed_plans=consumed)
+                     reference_weight=reference,consumed_plans=consumed,
+                     cement_state=_cement_at(final_operating, baseline[-1]['hour']))
     bad = next((item for item in baseline if not item['ok']), None)
     result = {'hours': total, 'days': int(cfg.get('simulation_days', 5)),
               'hours_per_day': float(cfg.get('simulation_hours_per_day', 8.)),
               'profile': profile_name(cfg), 'baseline': baseline,
               'optimized': None, 'action': None, 'actions': [],
+              'search_requested': optimize,
               'first_bad': bad, 'evaluated': 0, 'parallel_workers': 1,
               'search_levels': {}, 'final_state':final_state, **logs}
     _emit(progress_callback, 'baseline', {'points':len(baseline),
@@ -643,7 +756,7 @@ def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
     best = None
     evaluated = 0
     with _TrialExecutor(snap[0], snap[1], snap[2], remaining,
-                        observed_remaining, reference, when, total, wanted) as executor:
+                        observed_remaining, reference, when, total, wanted, cancel_event) as executor:
         singles = [[c] for c in candidates]
         single_scores = executor.evaluate(singles)
         evaluated += len(single_scores)
@@ -729,7 +842,7 @@ def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
         return result
     actions = best['actions']
     suffix, _, _ = _perform(snap[0], remaining, observed_remaining, reference,
-                            actions=actions, resume=snap)
+                            actions=actions, resume=snap, cancel_event=cancel_event)
     prefix = [row for row in baseline if row['hour'] < when]
     result['optimized'] = prefix + suffix
     result['actions'] = [{**a, 'valid_hours':best['metric']['duration'],

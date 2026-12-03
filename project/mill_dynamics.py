@@ -94,29 +94,28 @@ class DrumCharge:
                     0.008 + (5 - g) * 0.004, grade=g, age=0.0)
 
     @staticmethod
-    def _collide(a: Body, b: Body, restitution: float = 0.12) -> float:
+    def _collide(a: Body, b: Body, restitution: float = 0.12, *, fixed_b=False) -> float:
         dx, dy = b.x - a.x, b.y - a.y
         dsq = dx * dx + dy * dy
         rr = a.r + b.r
         if dsq >= rr * rr:
             return 0.0
         d = max(1e-6, sqrt(dsq))
-        nx, ny = dx / d, dy / d
+        nx, ny = (dx / d, dy / d) if dsq else (1., 0.)
+        share = 1. if fixed_b else .5
         overlap = rr - d
-        ma, mb = max(0.001, a.r ** 3), max(0.001, b.r ** 3)
-        total = ma + mb
-        a.x -= nx * overlap * (mb / total)
-        a.y -= ny * overlap * (mb / total)
-        b.x += nx * overlap * (ma / total)
-        b.y += ny * overlap * (ma / total)
+        a.x -= nx * overlap * share
+        a.y -= ny * overlap * share
+        b.x += nx * overlap * (1 - share)
+        b.y += ny * overlap * (1 - share)
         relative = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny
         if relative >= 0.0:
             return 0.0
-        impulse = -(1 + restitution) * relative / (1 / ma + 1 / mb)
-        a.vx -= impulse * nx / ma
-        a.vy -= impulse * ny / ma
-        b.vx += impulse * nx / mb
-        b.vy += impulse * ny / mb
+        impulse = -(1 + restitution) * relative
+        a.vx -= impulse * nx * share
+        a.vy -= impulse * ny * share
+        b.vx += impulse * nx * (1 - share)
+        b.vy += impulse * ny * (1 - share)
         return -relative
 
     def _wall(self, body: Body, friction: float) -> None:
@@ -160,7 +159,7 @@ class DrumCharge:
                 grain.y += grain.vy * dt
                 self._wall(grain, 0.08)
                 for ball in self.balls:
-                    speed = self._collide(grain, ball, restitution=0.08)
+                    speed = self._collide(grain, ball, restitution=0.08, fixed_b=True)
                     if speed > (0.52 if self.chamber == 1 else 0.44) and self.rng.random() < (0.22 if self.chamber == 1 else 0.14):
                         grain.grade = min(9, grain.grade + 1)
                         grain.r = max(0.003, grain.r * 0.79)
@@ -172,6 +171,29 @@ class DrumCharge:
                     other = self._fresh_grain()
                     grain.x, grain.y, grain.vx, grain.vy, grain.r, grain.grade, grain.age = (
                         other.x, other.y, other.vx, other.vy, other.r, other.grade, other.age)
+                self._wall(grain, 0.08)
+        # Убираем видимые пересечения после всех контактов кадра.
+        for _ in range(16):
+            adjusted = False
+            for i, a in enumerate(self.balls):
+                for b in self.balls[i + 1:]:
+                    dx, dy = b.x - a.x, b.y - a.y
+                    distance_squared = dx * dx + dy * dy
+                    radius = a.r + b.r
+                    if distance_squared >= (radius - .0005) ** 2:
+                        continue
+                    distance = sqrt(distance_squared)
+                    nx, ny = (dx / distance, dy / distance) if distance else (1., 0.)
+                    move = (radius - distance) / 2
+                    a.x -= nx * move
+                    a.y -= ny * move
+                    b.x += nx * move
+                    b.y += ny * move
+                    adjusted = True
+            for ball in self.balls:
+                self._wall(ball, 0.)
+            if not adjusted:
+                break
 
 
 class AxialTransport:
@@ -180,12 +202,8 @@ class AxialTransport:
     def __init__(self, chamber_lengths_m: list[float] | None = None,
                  seed: int = 31):
         self.rng = random.Random(seed)
-        lengths = chamber_lengths_m or [6.3, 6.6]
-        if len(lengths) < 2:
-            lengths = [lengths[0], lengths[0]]
-        total = max(0.1, float(sum(lengths[:2])))
-        self.chamber_lengths = [float(lengths[0]), float(lengths[1])]
-        self.split = self.chamber_lengths[0] / total
+        self.chamber_lengths = [float(length) for length in (chamber_lengths_m or [6.3, 6.6])[:2]]
+        self.split = self.chamber_lengths[0] / sum(self.chamber_lengths)
         self.time = 0.0
         self.discharge = 0
         self.particles: list[AxialParticle] = []
@@ -222,7 +240,7 @@ class AxialTransport:
                 if self.rng.random() < delta * 1.8:
                     p.grade = min(9, p.grade + 1)
             p.x += speed * delta
-            if abs(p.x - self.split) < 0.02 and self.rng.random() < 0.18:
+            if self.split < 1. and abs(p.x - self.split) < 0.02 and self.rng.random() < 0.18:
                 p.y = min(0.66, max(0.19, p.y + self.rng.uniform(-0.04, 0.05)))
                 p.grade = min(8, p.grade + 1)
             if p.x >= 1.0:
@@ -233,7 +251,7 @@ class AxialTransport:
             p.y = min(0.70, max(0.16, p.y))
 
     def media_layout(self) -> dict[str, list[tuple[float, float, float]]]:
-        """Return stylized ball layouts for both chambers.
+        """Return stylized ball layouts for the configured chambers.
 
         Coordinates are normalized inside each chamber rectangle.
         """
@@ -248,6 +266,8 @@ class AxialTransport:
                 if x < 0.96:
                     layout['ch1'].append((x, y - 0.03 * x, 0.044 - row * 0.004))
         # Chamber 2: smaller media and fuller fine-grinding bed.
+        if len(self.chamber_lengths) == 1:
+            return layout
         rows2 = 5
         for row in range(rows2):
             y = 0.80 - row * 0.10

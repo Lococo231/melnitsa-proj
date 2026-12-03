@@ -1,51 +1,54 @@
-"""Operator-facing workflow polish for cement mill simulation.
-
-Installed last, after staged_results_ui / responsive_ui / adaptive_graphs_ui.
-Adds help/export menus, removes verbose heading panels, and introduces
-segment-based simulation logging inside the Simulation tab.
-"""
+"""Справка, экспорт и подтверждённые отрезки работы мельницы."""
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime
-import io
+from datetime import datetime, timezone
 import json
 from pathlib import Path
+from uuid import uuid4
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QPainter, QColor, QPen
+from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel,
-    QMainWindow, QMessageBox, QMenu, QPlainTextEdit, QPushButton,
-    QScrollArea, QSplitter, QTableWidget, QTabWidget, QTableWidgetItem,
-    QTextBrowser, QToolButton, QVBoxLayout, QWidget,
+    QFileDialog, QFormLayout, QFrame, QHeaderView, QLabel, QMainWindow, QMessageBox,
+    QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTabWidget,
+    QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 import workspace_ui
 import timeline_ui
+from mill_visual_ui import HelpAnimationWidget
 from operator_export import save_selected_export
-from spatial_model import FORMULAS
+from formula_view import FormulaPanel
+from operation_timeline import remove_consumed_outside_horizon, saved_cement_state
+from simulation_journal import combine_segments
+from ui_data import simulation_period
+from workspace_logic import initial_conditions, journal_tables
 
 
 
 HTML_HELP = """
 <h2>Как работает программа</h2>
 <ol>
-<li><b>Задайте исходные данные мельницы.</b> Слева заполняются грансостав клинкера,
-геометрия барабана, режимы работы, состав мелющих тел и лабораторные/производственные параметры.</li>
-<li><b>Откройте «Симуляцию работы».</b> Выберите вид цемента и длительность очередного отрезка работы.</li>
-<li><b>Нажмите «Пуск».</b> Программа фиксирует текущие входные данные и рассчитывает модельный отрезок
-работы с изменением мелющих тел во времени.</li>
-<li><b>При необходимости измените исходные данные.</b> После нового «Пуск» следующий отрезок
-добавляется к предыдущему. Графики R0,08, R0,045, Блейна и массы загрузки продолжаются по общему времени.</li>
-<li><b>Используйте журнал симуляций.</b> На вкладке симуляции сохраняются номер расчёта,
-марка цемента, длительность и полный снимок входных параметров на момент запуска.</li>
+<li><b>Задайте исходные данные мельницы.</b> Введите параметры слева либо откройте пресет из файла или базы.</li>
+<li><b>Проверьте «Обзор».</b> При продолжении серии начальное состояние берётся из последнего сохранённого отрезка.</li>
+<li><b>Откройте «Симуляцию работы».</b> Выберите марку, время перехода и длительность отрезка.
+После изменения полей и плана автоматически обновятся графики.</li>
+<li><b>Нажмите «Записать в журнал».</b> Программа сохранит показанный отрезок, исходные данные и его план изменений.
+Следующий прогноз при продолжении начнётся с сохранённого конечного состояния. Записи доступны и в PostgreSQL.</li>
 <li><b>Экспорт.</b> Через меню «Экспорт» можно выбрать, какие таблицы и журналы выгружать в файл.</li>
 </ol>
 <p><b>Примечание.</b> R0,08 и R0,045 рассчитываются модельно по технологической карте; Блейн — расчётный прокси.
 При выходе показателей за нормативы используются рекомендации по корректировке загрузки.</p>
 """
+
+HTML_HELP += '''<h3>Движение загрузки по данным веб-прототипа</h3>
+    <p>Первая камера работает преимущественно за счёт ударного дробления падающими шарами
+    (катарктирование), вторая — за счёт каскадного перекатывания и истирания.
+    Межкамерная перегородка удерживает мелющие тела, но пропускает материал;
+    на выходе находится более тонкая фракция. Визуализация контактов 2D не заменяет
+    инженерную калибровку кинетики помола и промышленный расчёт DEM.</p>'''
 
 
 def _find_main_window(widget: QWidget | None) -> QMainWindow | None:
@@ -85,25 +88,13 @@ def _config_summary(cfg: dict) -> list[tuple[str, str]]:
     return items
 
 
-def _infer_cement_name(window, snapshot: dict) -> str:
-    for key in ('profile', 'cement_profile', 'cement_name', 'cement'):
-        value = snapshot.get(key)
-        if isinstance(value, str) and value:
-            return value
-    for cb in window.findChildren(QComboBox):
-        text = cb.currentText().strip()
-        if 'ЦЕМ' in text.upper():
-            return text
-    return 'Текущий режим'
-
-
 def _infer_duration_text(result: dict) -> str:
     days = result.get('days')
     hpd = result.get('hours_per_day')
     hours = result.get('hours')
     if days is not None and hpd is not None:
         try:
-            return f'{float(days):g} дней × {float(hpd):g} ч = {float(hours):g} ч'
+            return f'{float(hours):g} ч · {float(days):g} × {float(hpd):g} ч'
         except Exception:
             pass
     if hours is not None:
@@ -114,158 +105,72 @@ def _infer_duration_text(result: dict) -> str:
     return '—'
 
 
-def _offset_rows(rows: list[dict], offset: float, key='hour') -> list[dict]:
-    out = []
-    for row in rows or []:
-        nr = deepcopy(row)
-        if key in nr:
-            try:
-                nr[key] = float(nr[key]) + offset
-            except Exception:
-                pass
-        out.append(nr)
-    return out
+def journal_segments(window):
+    archive = window._journal_archive
+    return archive[1] if archive is not None else window._sim_segments
 
 
-def _offset_table_rows(rows: list[dict], offset: float, key='Час наработки',
-                       day_offset: float = 0.0,
-                       hours_per_day: float | None = None) -> list[dict]:
-    out = []
-    for row in rows or []:
-        nr = deepcopy(row)
-        if key in nr:
-            try:
-                local_hour = float(nr[key])
-                nr[key] = local_hour + offset
-                if 'День / час' in nr and hours_per_day and hours_per_day > 0:
-                    day = int(max(0.0, local_hour) // hours_per_day) + 1
-                    within = max(0.0, local_hour) % hours_per_day
-                    if local_hour > 0 and abs(within) < 1e-8:
-                        day -= 1
-                        within = hours_per_day
-                    nr['День / час'] = (
-                        f'день {int(day_offset) + day}, '
-                        f'час {within:g} из {hours_per_day:g}')
-            except Exception:
-                pass
-        out.append(nr)
-    return out
+def journal_result(window):
+    archive = window._journal_archive
+    return archive[2] if archive is not None else window._session_history_result
 
 
-def _combine_segments(segments: list[dict]) -> dict | None:
-    if not segments:
-        return None
-    total = {
-        'baseline': [],
-        'optimized': [],
-        'cement_changes': [],
-        'media_changes': [],
-        'parameter_changes': [],
-        'actions': [],
-        'hours': 0.0,
-        'days': 0.0,
-        'hours_per_day': 0.0,
-    }
-    offset = 0.0
-    days = 0.0
-    for index, segment in enumerate(segments, 1):
-        result = segment['result']
-        baseline = result.get('baseline') or []
-        for row in baseline:
-            nr = deepcopy(row)
-            nr['hour'] = float(nr.get('hour', 0.0)) + offset
-            nr['_segment_index'] = index
-            total['baseline'].append(nr)
-        for row in result.get('optimized') or []:
-            nr = deepcopy(row)
-            nr['hour'] = float(nr.get('hour', 0.0)) + offset
-            total['optimized'].append(nr)
-        for journal in ('cement_changes', 'media_changes', 'parameter_changes'):
-            total[journal].extend(_offset_table_rows(
-                result.get(journal) or [], offset, day_offset=days,
-                hours_per_day=float(result.get('hours_per_day', 0) or 0)))
-        actions = result.get('actions') or ([] if result.get('action') is None else [result['action']])
-        for action in actions:
-            na = deepcopy(action)
-            try:
-                na['hour'] = float(na.get('hour', 0.0)) + offset
-            except Exception:
-                pass
-            total['actions'].append(na)
-        hours = float(result.get('hours', 0.0) or 0.0)
-        offset += hours
-        days += float(result.get('days', 0.0) or 0.0)
-    last = segments[-1]['result']
-    for key in ('samples', 'sample_rows', 'summary', 'recommendation', 'action', 'warnings'):
-        if key in last:
-            total[key] = deepcopy(last[key])
-    total['hours'] = offset
-    total['days'] = days
-    total['hours_per_day'] = segments[-1]['result'].get('hours_per_day', 0)
-    total['media_mass_t'] = total['baseline'][-1].get('media_mass_t') if total['baseline'] else None
-    return total
+def _refresh_segment_log(window):
+    table = window._segment_table
+    data = journal_segments(window)
+    table.setRowCount(len(data))
+    for r, segment in enumerate(data):
+        for c, key in enumerate(('index', 'cement', 'duration', 'timestamp')):
+            value = str(segment[key])
+            item = QTableWidgetItem(value)
+            item.setToolTip(value)
+            table.setItem(r, c, item)
+    table.resizeColumnsToContents()
+    for column, width in enumerate((48, 190, 195, 175)):
+        text = table.horizontalHeaderItem(column).text()
+        header_width = table.horizontalHeader().fontMetrics().horizontalAdvance(text) + 32
+        table.setColumnWidth(column, max(table.columnWidth(column), width, header_width))
 
 
-class HelpAnimationWidget(QWidget):
-    def __init__(self, mode: str, parent=None):
-        super().__init__(parent)
-        self.mode = mode
-        self.phase = 0.0
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self._tick)
-        self.timer.start(40)
-        self.setMinimumHeight(240)
+def set_journal_archive(window, archive=None, *, select_tab=True):
+    window._journal_archive = archive
+    window._journal_heading.setText('Текущая серия' if archive is None else 'Архив · ' + archive[0])
+    window._journal_current.setVisible(archive is not None)
+    window._journal_note.setVisible(archive is None)
+    _refresh_segment_log(window)
+    if select_tab:
+        window.right.setCurrentIndex(window.timeline_editor_index)
+    if window.right.tabs.currentIndex() == window.timeline_editor_index:
+        window._render_active()
 
-    def _tick(self):
-        self.phase = (self.phase + 0.07) % 6.28318
-        self.update()
 
-    def paintEvent(self, _event):
-        p = QPainter(self)
-        p.fillRect(self.rect(), QColor('#122738'))
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        r = self.rect().adjusted(18, 18, -18, -18)
-        p.setPen(QPen(QColor('#53738d'), 3))
-        p.setBrush(QColor('#1b3a4d'))
-        p.drawRoundedRect(r, 16, 16)
-        p.setPen(QColor('#dfeef8'))
-        if self.mode == 'cross':
-            p.drawText(r.adjusted(0, 6, 0, 0), Qt.AlignmentFlag.AlignHCenter, 'Поперечный разрез барабана')
-            cx, cy = r.center().x(), r.center().y() + 16
-            radius = min(r.width(), r.height()) * 0.30
-            p.setBrush(QColor(30, 70, 90, 90))
-            p.drawEllipse(int(cx-radius), int(cy-radius), int(radius*2), int(radius*2))
-            for i in range(22):
-                angle = self.phase + i * 0.32
-                bx = cx + 0.72 * radius * __import__('math').cos(angle)
-                by = cy + 0.72 * radius * __import__('math').sin(angle)
-                size = 10 + (i % 3)
-                p.setBrush(QColor('#d2b16d' if i % 2 else '#80c7de'))
-                p.setPen(Qt.PenStyle.NoPen)
-                p.drawEllipse(int(bx-size/2), int(by-size/2), size, size)
-        else:
-            p.drawText(r.adjusted(0, 6, 0, 0), Qt.AlignmentFlag.AlignHCenter, 'Продольный разрез мельницы')
-            left = r.left() + 18
-            right = r.right() - 18
-            top = r.top() + 58
-            bottom = r.bottom() - 28
-            mid = left + (right-left) * 0.58
-            p.setPen(QPen(QColor('#7f9db0'), 2))
-            p.drawLine(int(mid), top, int(mid), bottom)
-            p.drawText(int((left+mid)/2)-40, top-12, 'Камера 1')
-            p.drawText(int((mid+right)/2)-40, top-12, 'Камера 2')
-            # material stream
-            p.setPen(QPen(QColor('#4ec4ff'), 3))
-            y = top + 18 + int(8 * __import__('math').sin(self.phase * 1.8))
-            p.drawLine(left + 8, y, right - 8, y)
-            # grinding bodies
-            for i in range(14):
-                x = left + 18 + i * (right-left-36) / 13.0
-                wobble = 10 * __import__('math').sin(self.phase*1.4 + i*0.55)
-                p.setBrush(QColor('#e1c275' if x < mid else '#7bd0be'))
-                p.setPen(Qt.PenStyle.NoPen)
-                p.drawEllipse(int(x-7), int((top+bottom)/2 + wobble), 14, 14)
-        p.end()
+def set_current_series(window, series_id, segments, combined, *, continuing=True):
+    window._series_id = series_id
+    window._sim_segments = segments
+    window._session_history_result = combined
+    with QSignalBlocker(window._segment_continue):
+        window._segment_continue.setChecked(continuing)
+    if window._journal_archive is None:
+        _refresh_segment_log(window)
+
+
+def resume_series(window, series_id, segments, combined):
+    # Сохраняем более свежие подтверждённые отрезки этого окна, пока они отправляются.
+    if (str(window._series_id) == str(series_id) and len(window._sim_segments) > len(segments)
+            and not window.database.has_journal_conflict()):
+        segments, combined = window._sim_segments, window._session_history_result
+    cfg = deepcopy(segments[-1]['snapshot'])
+    cfg['cement_profile'] = saved_cement_state(segments[-1])['profile']
+    days, hours = simulation_period(cfg)
+    cfg['horizon_h'] = days * hours
+    remove_consumed_outside_horizon(cfg, segments[-1]['result']['final_state'])
+    window.load_config(cfg, calculate=False)
+    set_current_series(window, series_id, segments, combined)
+    set_journal_archive(window, select_tab=False)
+    window._history_notice = ''
+    window._profile_explicit_mill = None
+    window.schedule()
+    window.right.setCurrentIndex(0)
 
 
 class SimulationDetailDialog(QDialog):
@@ -274,9 +179,8 @@ class SimulationDetailDialog(QDialog):
         self.setWindowTitle(f'Симуляция №{segment["index"]}')
         self.resize(760, 680)
         layout = QVBoxLayout(self)
-        info = QLabel(f'<b>Вид цемента:</b> {segment["cement"]}<br>'
-                      f'<b>Длительность:</b> {segment["duration"]}<br>'
-                      f'<b>Время запуска:</b> {segment["timestamp"]}')
+        info = QLabel(f'{segment["cement"]} · {segment["duration"]}\n{segment["timestamp"]}')
+        info.setTextFormat(Qt.TextFormat.PlainText)
         info.setWordWrap(True)
         layout.addWidget(info)
         tabs = QTabWidget()
@@ -291,6 +195,14 @@ class SimulationDetailDialog(QDialog):
             snap.setItem(r, 1, QTableWidgetItem(v))
         snap.resizeColumnsToContents()
         tabs.addTab(snap, 'Снимок входных данных')
+        for key, title in (('cement_changes', 'Смена марки'), ('media_changes', 'Мелющие тела'),
+                           ('parameter_changes', 'Уставки')):
+            changes = segment['result'].get(key) or []
+            if changes and parent is not None:
+                sheet = QTableWidget()
+                parent._read_only_table(sheet)
+                parent._populate_result(sheet, changes, list(changes[0]))
+                tabs.addTab(sheet, title)
         raw = QPlainTextEdit(json.dumps(segment['snapshot'], ensure_ascii=False, indent=2))
         raw.setReadOnly(True)
         tabs.addTab(raw, 'JSON')
@@ -305,10 +217,14 @@ class ExportDialog(QDialog):
     def __init__(self, window, parent=None):
         super().__init__(parent or window)
         self.window = window
-        self.setWindowTitle('Экспорт данных')
+        archive = window._journal_archive
+        self.setWindowTitle('Экспорт данных' if archive is None else 'Экспорт архивной серии')
         self.resize(520, 420)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel('Выберите данные, которые нужно включить в экспортный файл:'))
+        source = QLabel('Выберите данные для файла' if archive is None else archive[0])
+        source.setTextFormat(Qt.TextFormat.PlainText)
+        source.setWordWrap(True)
+        layout.addWidget(source)
         self.checks = {}
         for key, text, checked in [
             ('segments', 'Журнал симуляций', True),
@@ -320,6 +236,8 @@ class ExportDialog(QDialog):
             ('journal_tables', 'Автоматический журнал и история', True),
             ('current_config', 'Текущая конфигурация', True),
         ]:
+            if archive is not None and key not in ('segments', 'segment_details', 'journal_tables'):
+                continue
             cb = QCheckBox(text)
             cb.setChecked(checked)
             self.checks[key] = cb
@@ -344,15 +262,15 @@ class ExportDialog(QDialog):
             return
         suffix = '.xlsx' if self.format_combo.currentIndex() == 0 else '.json'
         file_filter = 'Excel (*.xlsx)' if suffix == '.xlsx' else 'JSON (*.json)'
-        path, _ = QFileDialog.getSaveFileName(
+        dialog = QFileDialog(
             self, 'Сохранить экспорт',
             str(Path.home() / f'melnitsa_export{suffix}'), file_filter)
-        if not path:
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setDefaultSuffix(suffix[1:])
+        if not dialog.exec():
             return
-        path = Path(path)
-        if not path.suffix:
-            path = path.with_suffix(suffix)
-        elif path.suffix.lower() != suffix:
+        path = Path(dialog.selectedFiles()[0])
+        if path.suffix.lower() != suffix:
             self.info.setText(f'Для выбранного формата укажите расширение {suffix}.')
             return
         try:
@@ -366,19 +284,23 @@ class ExportDialog(QDialog):
 
 
 def export_selected(window, selected: list[str], path: Path):
+    window.check_export_path(path)
     payload = {
         'created_at': datetime.now().isoformat(timespec='seconds'),
         'selected': selected,
     }
+    if window._journal_archive is not None:
+        payload['journal_title'] = window._journal_archive[0]
     if 'segments' in selected:
         payload['segments'] = [
             {'index': s['index'], 'cement': s['cement'], 'duration': s['duration'], 'timestamp': s['timestamp']}
-            for s in getattr(window, '_sim_segments', [])
+            for s in journal_segments(window)
         ]
     if 'segment_details' in selected:
         payload['segment_details'] = [
-            {'index': s['index'], 'cement': s['cement'], 'duration': s['duration'], 'snapshot': s['snapshot']}
-            for s in getattr(window, '_sim_segments', [])
+            {'index': s['index'], 'cement': s['cement'], 'duration': s['duration'],
+             'snapshot': s['snapshot'], 'plan': s.get('plan')}
+            for s in journal_segments(window)
         ]
     if 'sim_status' in selected:
         # This is a QLabel, not a QTableWidget.
@@ -391,6 +313,10 @@ def export_selected(window, selected: list[str], path: Path):
         from production_planning import starting_media
         from production_ui import _fmt
         active = getattr(window, '_active_payload', None)
+        controller = getattr(window, '_live_controller', None)
+        if controller is not None and (
+                active is None or getattr(window, '_preview_payload_version', -1) != controller.version):
+            raise ValueError('Дождитесь расчёта текущих параметров перед экспортом среза.')
         cfg = active[0] if active is not None else window.config_data
         quality = (active[2] if active is not None else
                    getattr(window, 'quality_data', None)) or {}
@@ -410,12 +336,12 @@ def export_selected(window, selected: list[str], path: Path):
                 for row in (active[1]['cohort_results'] if active is not None else starting_media(cfg))
             ]
     if 'journal_tables' in selected:
-        payload['journal_initial'] = _table_to_rows(window._workspace_initial)
-        payload['journal_tables'] = {k: _table_to_rows(v) for k, v in getattr(window, '_workspace_log_tables', {}).items()}
         from current_results_ui import history_rows
-        payload['journal_tables']['Показатели'] = history_rows(getattr(window,'_session_history_result',None))
+        journal = journal_result(window) or {}
+        payload['journal_initial'] = initial_conditions(journal)
+        payload['journal_tables'] = {**journal_tables(journal), 'Показатели': history_rows(journal)}
     if 'current_config' in selected:
-        payload['current_config'] = deepcopy(window.collect_config())
+        payload['current_config'] = window.collect_standalone_config()
 
     save_selected_export(payload, path)
 
@@ -425,22 +351,18 @@ def install(MillWindow):
         return
     MillWindow._operator_workflow_installed = True
     old_build = MillWindow._build
-    old_done = MillWindow._sim_done
-    old_fail = MillWindow._sim_fail
     old_journal_view = workspace_ui._journal_view
     old_history_plot = timeline_ui._timeline_history_plot
 
     def journal_view(window, result):
         # Journal tables and their exports describe all recorded runs. Keep
         # the latest segment result separate for recommendations/application.
-        combined = getattr(window, '_session_history_result', None)
-        if combined is None:
-            combined = _combine_segments(getattr(window, '_sim_segments', []))
-        return old_journal_view(window, combined or result)
+        return old_journal_view(window, journal_result(window) or {})
 
     def history_plot(window, result):
-        return old_history_plot(
-            window, getattr(window, '_session_history_result', None) or result)
+        history = journal_result(window)
+        if history:
+            return old_history_plot(window, history)
 
     def _hide_helper_headings(window):
         texts = {
@@ -472,18 +394,6 @@ def install(MillWindow):
             window._media_stages.setTabText(0, 'Начальная загрузка')
             window._media_stages.setTabText(1, 'Износ фракций')
 
-    def _add_table_caption(layout, text, before_widget):
-        label = QLabel(text)
-        label.setStyleSheet('background:#2a4a61; color:#eef4f8; padding:6px 10px; '
-                            'border-top-left-radius:4px; border-top-right-radius:4px; '
-                            'border:1px solid #4a6577; border-bottom:none;')
-        idx = layout.indexOf(before_widget)
-        if idx < 0:
-            layout.addWidget(label)
-        else:
-            layout.insertWidget(idx, label)
-        return label
-
     def _add_help_menu(window):
         bar = window.menuBar()
         if getattr(window, '_how_menu', None) is not None:
@@ -502,10 +412,16 @@ def install(MillWindow):
             page1 = QTextBrowser()
             page1.setHtml(HTML_HELP)
             tabs.addTab(page1, 'Справка')
-            formulas = QTextBrowser()
-            formulas.setOpenExternalLinks(True)
-            formulas.setHtml(FORMULAS)
-            tabs.addTab(formulas, 'Формулы модели')
+            formulas = QWidget()
+            formula_layout = QVBoxLayout(formulas)
+            formula_layout.setContentsMargins(0, 0, 0, 0)
+            formula_index = tabs.addTab(formulas, 'Формулы модели')
+
+            def open_formulas(index):
+                if index == formula_index and not formula_layout.count():
+                    formula_layout.addWidget(FormulaPanel())
+
+            tabs.currentChanged.connect(open_formulas)
             cross = QWidget()
             cl = QVBoxLayout(cross)
             cl.addWidget(QLabel('Анимация движения мелющих тел в поперечном разрезе барабана.'))
@@ -513,7 +429,7 @@ def install(MillWindow):
             tabs.addTab(cross, 'Разрез по ширине')
             length = QWidget()
             ll = QVBoxLayout(length)
-            ll.addWidget(QLabel('Схема работы мельницы в продольном разрезе: две камеры, поток материала и движение тел.'))
+            ll.addWidget(QLabel('Продольный разрез мельницы с потоком материала и мелющими телами.'))
             ll.addWidget(HelpAnimationWidget('length'), 1)
             tabs.addTab(length, 'Разрез по длине')
             lay.addWidget(tabs, 1)
@@ -534,86 +450,48 @@ def install(MillWindow):
         menu.addAction(act)
         act.triggered.connect(lambda: ExportDialog(window).exec())
 
-    def _simulation_page(window):
-        page = window.right.tabs.widget(window.sim_tab_index)
-        return page.widget() if isinstance(page, QScrollArea) else page
-
-    def _find_run_button(window):
-        page = _simulation_page(window)
-        for button in page.findChildren(QPushButton):
-            t = button.text().lower()
-            if 'пуск' in t or 'рассчитать' in t or 'просимулировать' in t:
-                return button
-        return None
-
     def _build_segment_ui(window):
-        page = _simulation_page(window)
-        layout = page.layout()
-        # hide planner block: user now works via sequential simulation runs.
-        if hasattr(window, '_workspace_plan_toggle'):
-            window._workspace_plan_toggle.hide()
-        if hasattr(window, '_workspace_planner_scroll'):
-            window._workspace_planner_scroll.hide()
-        # clearer status area heading.
-        window._operator_sim_status_caption = _add_table_caption(
-            layout, 'Итог проверки качества и производительности', window.sim_table)
-        # simulation journal.
         box = QFrame()
         box.setObjectName('simulation-journal-frame')
         box.setStyleSheet('QFrame#simulation-journal-frame {border:1px solid #375a72; border-radius:6px; background:#12283a;}')
         bl = QVBoxLayout(box)
         bl.setContentsMargins(0, 0, 0, 8)
         bl.setSpacing(6)
-        hdr = QLabel('Журнал симуляций')
-        hdr.setStyleSheet('background:#2a4a61; color:#eef4f8; padding:7px 10px; '
-                          'border-top-left-radius:5px; border-top-right-radius:5px;')
-        bl.addWidget(hdr)
-        note = QLabel('Продолжение переносит изношенные шары, запас материала и засорение. '
-                      'Уставки берутся из текущих полей; новые строки журнала выполняются относительно начала отрезка, '
-                      'прежние строки не повторяются. Предложения оптимизатора не применяются автоматически. '
-                      'Снимите флажок для новой серии (журнал заменяется после успешного расчёта).')
+        note = QLabel('Здесь показаны подтверждённые отрезки. Продолжение учитывает износ, запас материала '
+                      'и состояние перехода между марками. Новая серия появится после записи её первого отрезка.')
         note.setWordWrap(True)
         note.setStyleSheet('padding:0 10px; color:#bcd2de;')
         bl.addWidget(note)
-        window._segment_continue=QCheckBox('Продолжать с конечного состояния предыдущего отрезка')
-        window._segment_continue.setChecked(True)
-        bl.addWidget(window._segment_continue)
         table = QTableWidget()
         table.setColumnCount(4)
-        table.setHorizontalHeaderLabels(['№', 'Вид цемента', 'Длительность', 'Время запуска'])
+        table.setHorizontalHeaderLabels(['№', 'Марка цемента', 'Длительность', 'Время записи'])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        table.verticalHeader().hide()
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setMinimumHeight(160)
         table.doubleClicked.connect(lambda *_: _open_current_segment(window))
+        bl.addWidget(QLabel('Записанные отрезки'))
         bl.addWidget(table)
         open_btn = QPushButton('Открыть выбранную запись')
         open_btn.clicked.connect(lambda *_: _open_current_segment(window))
         bl.addWidget(open_btn, 0, Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(box)
         window._segment_log_frame = box
         window._segment_table = table
+        window._journal_note = note
+        window._journal_archive = None
         window._sim_segments = []
+        window._series_id = None
         window._session_history_result = None
-        window._segment_capture_requested = False
-
-    def _refresh_segment_log(window):
-        table = getattr(window, '_segment_table', None)
-        if table is None:
-            return
-        data = getattr(window, '_sim_segments', [])
-        table.setRowCount(len(data))
-        for r, seg in enumerate(data):
-            vals = [seg['index'], seg['cement'], seg['duration'], seg['timestamp']]
-            for c, val in enumerate(vals):
-                table.setItem(r, c, QTableWidgetItem(str(val)))
-        table.resizeColumnsToContents()
+        window._history_notice = ''
 
     def _open_current_segment(window):
         table = getattr(window, '_segment_table', None)
         if table is None or table.currentRow() < 0:
             return
         idx = table.currentRow()
-        segment = window._sim_segments[idx]
+        segment = journal_segments(window)[idx]
         SimulationDetailDialog(segment, window).exec()
 
 
@@ -636,51 +514,40 @@ def install(MillWindow):
             if splitter.count() >= 2:
                 splitter.setStretchFactor(0, 1)
                 splitter.setStretchFactor(1, 2)
-        # stop using auto text that suggests editable planning.
-        if hasattr(self, 'sim_apply'):
-            self.sim_apply.setText('Внести план')
         _refresh_segment_log(self)
 
-    def sim_done(self, n, result):
-        if n != getattr(self, '_sim_generation', -1):
+    def record_simulation(self):
+        if not self.sim_record.isEnabled() or self.database.record_block_reason():
             return
-        if (getattr(self, '_segment_capture_requested', False)
-                and n == getattr(self, '_segment_pending_generation', None)):
-            if getattr(self,'_segment_pending_new_series',False):
-                self._sim_segments.clear()
-            self._segment_continue.setChecked(True)
-            snapshot = deepcopy(getattr(self, '_segment_pending_snapshot', {}) or {})
-            cement = _infer_cement_name(self, snapshot)
-            duration = _infer_duration_text(result)
-            segment = {
-                'index': len(getattr(self, '_sim_segments', [])) + 1,
-                'cement': cement,
-                'duration': duration,
-                'timestamp': getattr(self, '_segment_pending_timestamp', datetime.now().strftime('%Y-%m-%d %H:%M:%S')),
-                'snapshot': snapshot,
-                'result': deepcopy(result),
-            }
-            self._sim_segments.append(segment)
-            offset = 0.0
-            for seg in self._sim_segments:
-                offset += float(seg['result'].get('hours', 0.0) or 0.0)
-                seg['_offset_end'] = offset
-            self._segment_capture_requested = False
-            # Publish the common result before older completion handlers can
-            # request history images for this generation.
-            self._session_history_result = _combine_segments(self._sim_segments)
-            _refresh_segment_log(self)
-            controller=getattr(self,'_live_controller',None)
-            if controller is not None:controller.mark()
-        old_done(self, n, result)
-
-    def sim_fail(self, n, error):
-        old_fail(self, n, error)
-        if n == getattr(self, '_segment_pending_generation', None):
-            self._segment_capture_requested = False
+        prior = self._sim_segments if self._segment_pending_continuing else []
+        series_id = self._series_id if prior else uuid4()
+        result = {key: value for key, value in self._sim_result.items() if not key.startswith('_')}
+        result.update(optimized=None, action=None, actions=[])
+        if result.get('evaluated'):
+            result.update(status='Сохранён базовый прогноз с утверждённым планом изменений.',
+                          evaluated=0, search_levels={})
+        snapshot = self._segment_pending_snapshot
+        cement = result['final_state']['cement_state']['profile']
+        recorded_at = datetime.now().astimezone()
+        segment = {
+            'index': len(prior) + 1, 'segment_id': str(uuid4()),
+            'previous_segment_id': prior[-1].get('segment_id') if prior else None,
+            'cement': cement, 'duration': _infer_duration_text(result),
+            'timestamp': recorded_at.strftime('%Y-%m-%d %H:%M:%S'),
+            'recorded_at': recorded_at.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
+            'snapshot': snapshot, 'plan': self._segment_pending_plan, 'result': result,
+        }
+        segments = prior + [segment]
+        set_current_series(self, series_id, segments, combine_segments(segments))
+        set_journal_archive(self, select_tab=False)
+        self._history_notice = ''
+        with QSignalBlocker(self.cement_profile):
+            self.cement_profile.setCurrentText(cement)
+        self.database.record_segment(series_id, segment)
+        self.schedule()
+        self.sim_status.setText(f'Отрезок №{segment["index"]} записан. Готовится следующий прогноз.')
 
     MillWindow._build = build
-    MillWindow._sim_done = sim_done
-    MillWindow._sim_fail = sim_fail
+    MillWindow._record_simulation = record_simulation
     workspace_ui._journal_view = journal_view
     timeline_ui._timeline_history_plot = history_plot

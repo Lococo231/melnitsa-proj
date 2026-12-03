@@ -49,9 +49,9 @@ def profile_name(cfg: dict) -> str:
     return name if name in PROFILES else DEFAULT_PROFILE
 
 
-def assessments(cfg: dict, quality: dict, q_tph: float | None = None) -> list[dict]:
+def assessments(cfg: dict, quality: dict, q_tph: float | None = None, *, evaluate_grade=True) -> list[dict]:
     """Оценки без округления; округление допустимо лишь в представлении."""
-    profile = PROFILES[profile_name(cfg)]
+    profile = PROFILES[profile_name(cfg)] if evaluate_grade else {}
     result = []
     for key, rule in profile.items():
         actual = float(quality[key])

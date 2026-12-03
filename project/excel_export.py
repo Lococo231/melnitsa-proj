@@ -12,7 +12,11 @@ from typing import Any
 import xlsxwriter
 from xlsxwriter.utility import xl_col_to_name
 
-from model import initial_cohorts, quality_at, quality_over_time, recommends, lab_bond_from_config, config_at_time
+from model import (SIEVES, config_at_time, initial_cohorts, lab_bond_from_config,
+                   piece_count, quality_at, recommends)
+from operation_timeline import simulate_operation_timeline
+from production_planning import PROFILES, assessments, plan_reload, profile_name, starting_media
+from shift_simulation import operation_day
 
 
 def clean(value: Any) -> Any:
@@ -53,7 +57,10 @@ class Report:
             ws.set_column(j, j, width, self.numeric)
         for i, row in enumerate(rows, start=1):
             for j, key in enumerate(cols):
-                v = clean(row.get(key))
+                v = row.get(key)
+                if v is None:
+                    continue
+                v = clean(v)
                 if isinstance(v, bool):
                     ws.write_boolean(i, j, v)
                 elif isinstance(v, (float, int)):
@@ -90,14 +97,21 @@ class Report:
         ws.insert_chart(cell, chart, {"x_offset": 8, "y_offset": 4})
 
 
-def export_excel(cfg: dict, run: dict) -> bytes:
+def _quality_value(quality, key):
+    return quality[key] if quality['quality_available'] else None
+
+
+def export_excel(cfg: dict, run: dict, *, cancel_event=None) -> bytes:
     """Готовый .xlsx как bytes; подходит для st.download_button и Python CLI."""
     output = BytesIO()
     wb = xlsxwriter.Workbook(output, {"in_memory": True})
     report = Report(wb)
     try:
-        q0 = quality_at(cfg, initial_cohorts(cfg))
-        q1 = quality_at(config_at_time(cfg,cfg["horizon_h"]), run["cohorts"])
+        start = (run.get("state_history") or [{}])[0]
+        q0 = quality_at(config_at_time(cfg, 0.), start.get("cohorts") or initial_cohorts(cfg),
+                        state=start.get("material_state"))
+        q1 = quality_at(config_at_time(cfg, cfg["horizon_h"]), run["cohorts"],
+                        state=run.get("material_state"))
         recommended = recommends(cfg, run)
         lab_wi,lab_wi_origin = lab_bond_from_config(cfg)
 
@@ -112,14 +126,14 @@ def export_excel(cfg: dict, run: dict) -> bytes:
         summary.set_column("C:C", 69)
         summary.freeze_panes(3, 0)
         inputs = [
-            ("Производительность в начале, т/ч", run["throughput"]["product_tph"], "Измеренная / заданная"),
+            ("Производительность в начале, т/ч", q0["product_tph"], "Расчётный выпуск в начале периода"),
             ("Средняя производительность, т/ч", run["throughput"]["average_product_tph"], "Выпуск за период / часы"),
             ("Произведено за период, т", run["throughput"]["total_production_t"], "Сумма Q(t) × Δt"),
             ("Внутренний поток через мельницу, т/ч", run["throughput"]["mill_feed_tph"], "При возврате сепаратора"),
             ("Мощность, кВт", sum(m["power_kw"] for m in cfg["mills"]), "Из исходных параметров приводов"),
             ("Удельная энергия, кВт·ч/т", run["throughput"]["operating_specific_energy"], "Мощность / продукт"),
             ("F80 подачи, мкм", q1["f80_um"], "Расчёт из импортированного грансостава клинкера"),
-            ("P80 продукта, мкм", q1["p80_um"], "Расчёт из модельного состава продукта"),
+            ("P80 продукта, мкм", _quality_value(q1, "p80_um"), "Расчёт из модельного состава продукта"),
             ("Wi лабораторный (Бонд), кВт·ч/т", lab_wi, lab_wi_origin),
             ("Wi эксплуатационный, кВт·ч/т", q1["operating_wi_kwh_t"], "Оценка по мощности, Q, F80, P80; НЕ лабораторный Bond Wi"),
             ("Наработка, ч", cfg["horizon_h"], "Состояние на конец горизонта"),
@@ -128,10 +142,10 @@ def export_excel(cfg: dict, run: dict) -> bytes:
             ("Относительная абразивность", cfg["abrasion_factor"], "Нужна калибровка на данных предприятия"),
             ("Масса исходной загрузки, т", run["initial_media_t"], "По размерам и загрузке"),
             ("Потеря массы за период, т", run["total_wear_t"], "Результат численной интеграции"),
-            ("R0.08 в начале, %", q0["r008"], "Модель, не лабораторное измерение"),
-            ("R0.08 в конце, %", q1["r008"], "Модель, не лабораторное измерение"),
-            ("R0.045 в конце, %", q1["r0045"], "Модель, не лабораторное измерение"),
-            ("Блейн-прокси, см²/г", q1["blaine_proxy"], "Эмпирический индикатор, не лабораторное измерение"),
+            ("R0.08 в начале, %", _quality_value(q0, "r008"), "Модель, не лабораторное измерение"),
+            ("R0.08 в конце, %", _quality_value(q1, "r008"), "Модель, не лабораторное измерение"),
+            ("R0.045 в конце, %", _quality_value(q1, "r0045"), "Модель, не лабораторное измерение"),
+            ("Блейн-прокси, см²/г", _quality_value(q1, "blaine_proxy"), "Эмпирический индикатор, не лабораторное измерение"),
         ]
         for idx, (name, value, note) in enumerate(inputs, 3):
             summary.write_string(idx, 0, name)
@@ -201,7 +215,12 @@ def export_excel(cfg: dict, run: dict) -> bytes:
         report.sheet("Фракции_износ", run["cohort_results"])
         report.sheet("Догрузка", recommended or [{"Состояние": "Догрузка пока не требуется"}])
 
-        quality = quality_over_time(cfg, run)
+        quality = [
+            {"Наработка, ч": hour, "R0.08, %": _quality_value(q, "r008"),
+             "R0.045, %": _quality_value(q, "r0045"),
+             "Блейн-прокси, см²/г": _quality_value(q, "blaine_proxy")}
+            for hour, q in ((0., q0), (hist[-1]["hours"], q1))
+        ]
         sh, cols, n = report.sheet("Тонкость_во_времени", quality)
         if n > 2:
             report.line(sh, "Полные остатки во времени, %", 0,
@@ -218,7 +237,7 @@ def export_excel(cfg: dict, run: dict) -> bytes:
         geometry = []
         for drum, mill in enumerate(cfg["mills"], 1):
             for chamber, ch in enumerate(mill["chambers"], 1):
-                geometry.append({"Барабан": drum, "Название": mill["name"],
+                geometry.append({"Барабан": drum, "Название": mill.get("name", "Мельница"),
                                  "Диаметр барабана, м": mill["diameter_m"],
                                  "Внутренний диаметр камеры, м":ch.get("diameter_m",mill["diameter_m"]),
                                  "Длина барабана, м": mill["length_m"],
@@ -235,10 +254,177 @@ def export_excel(cfg: dict, run: dict) -> bytes:
             {"Раздел": "Осевой тест", "Источник": "Cement Mill Axial Test", "URL": "https://www.thecementgrindingoffice.com/Preview.pdf"},
         ]
         report.sheet("Источники", sources, {"URL": 70, "Источник": 47})
-        from production_export import extend_report
-        extend_report(wb, report, cfg, run, q1)
-        from shift_export import extend_shift_report
-        extend_shift_report(wb, report, cfg)
+        _write_production_sheets(wb, report, cfg, run, q1, cancel_event)
+        _write_shift_sheets(report, cfg, cancel_event)
     finally:
         wb.close()
     return output.getvalue()
+
+
+def _write_production_sheets(wb, report, cfg, run, final_quality, cancel_event):
+    profile = profile_name(cfg)
+    q = run['rows'][-1]['Производительность, т/ч']
+    checks = assessments(cfg, final_quality, q)
+    check_rows = [{
+        'Показатель': r['label'], 'Прогноз': r['value']
+        if r['key'] == 'throughput' or final_quality['quality_available'] else None,
+        'Минимум': r['minimum'], 'Максимум': r['maximum'],
+        'Соответствие': 'ДА' if r['ok'] else 'НЕТ',
+        'Тип требования': 'Технологическая карта / уставка' if r['key'] != 'throughput'
+                            else 'Заданный минимум выпуска',
+    } for r in checks]
+    report.sheet('Нормы_и_выпуск', check_rows)
+
+    load = starting_media(cfg)
+    sh, cols, end_row = report.sheet('Начальная_загрузка', load)
+    if load:
+        sh.write(end_row + 1, 0, 'ИТОГО, т', report.emphasis)
+        sh.write_number(end_row + 1, cols.index('Начальная масса, т'),
+                        sum(r['Начальная масса, т'] for r in load), report.emphasis)
+        sh.write(end_row + 3, 0, 'Количество тел целое, масса приведена к нему; округление half-up при вводе тонн.')
+
+    plan = plan_reload(cfg, run, cancelled=cancel_event.is_set if cancel_event is not None else None)
+    plan_rows = []
+    for media in plan['rows']:
+        count = piece_count(media, media['initial_t'])
+        plan_rows.append({'Камера': media['chamber'], 'Тип': media['type'],
+                          'Материал': media['material'], 'Ø, мм': media['diameter_mm'],
+                          'L/D': media['aspect'], 'Догрузить, т': media['initial_t'],
+                          'Количество, шт': count})
+    if not plan_rows:
+        plan_rows = [{'Состояние': 'Нулевой расчётный объём / отсутствует допустимый сценарий'}]
+    sh, _, end = report.sheet('План_догрузки_к_концу', plan_rows)
+    sh.write(end + 2, 0, 'Технологическая карта: ' + profile)
+    sh.write(end + 3, 0, 'Решение: ' + plan['status'])
+    sh.write(end + 4, 0, 'Всего, т:')
+    sh.write_number(end + 4, 1, plan['total_t'])
+    sh.write(end + 5, 0, 'План на конец горизонта. Предел подачи зависит от состояния загрузки.')
+    sh.write(end + 6, 0, 'Без подтверждения лаборатории и калибровки модель не удостоверяет качество цемента.')
+
+    # Аналог заводской схемы: проба/точка, место, секции каждого сита.
+    sieve_sizes = sorted(cfg.get('sieves_mm', SIEVES), reverse=True)
+    samples = final_quality['samples']
+    ws = wb.add_worksheet('Пробы_по_длине')
+    ws.hide_gridlines(2)
+    ws.freeze_panes(4, 3)
+    ws.set_column(0, 0, 12)
+    ws.set_column(1, 1, 20)
+    ws.set_column(2, 2, 15)
+    ws.set_column(3, 3 + 3*len(sieve_sizes)-1, 21)
+    last_col = 2 + 3*len(sieve_sizes)
+    ws.merge_range(0, 0, 0, max(last_col, 4),
+                   'ДИАГРАММА ПОМОЛА · расчётное распределение по длине', report.title)
+    ws.set_row(0, 36)
+    ws.merge_range(1, 0, 1, max(last_col, 4),
+                   'Форма по образцам производства; веса проб не измерялись, поэтому ячейки «г» пустые.')
+    ws.merge_range(2, 0, 3, 0, '№ пробы', report.header)
+    ws.merge_range(2, 1, 3, 1, 'Место, м', report.header)
+    ws.merge_range(2, 2, 3, 2, 'Камера', report.header)
+    for i, size in enumerate(sieve_sizes):
+        first = 3 + 3*i
+        ws.merge_range(2, first, 2, first+2, f'Сито № {size:g} мм', report.header)
+        for k, title in enumerate(('Остаток, г (не измер.)',
+                                   'Фракц. остаток, %', 'Полный остаток, %')):
+            ws.write(3, first+k, title, report.header)
+    ws.set_row(2, 26)
+    ws.set_row(3, 42)
+    for idx, row in enumerate(samples):
+        r = idx + 4
+        ws.write_number(r, 0, idx+1, report.numeric)
+        ws.write_number(r, 1, row['Расстояние по камерам, м'], report.numeric)
+        ws.write_number(r, 2, row.get('Камера', 1), report.numeric)
+        prev = 0.0
+        for j, size in enumerate(sieve_sizes):
+            # R(s) -- полный (кумулятивный) остаток на данном сите.
+            value = row[f'R{size:g}, %']
+            if value is None:
+                prev = None
+                continue
+            total = max(0.0, min(100.0, value))
+            if prev is not None:
+                ws.write_number(r, 3 + 3*j + 1, max(0.0, total - prev), report.numeric)
+            ws.write_number(r, 3 + 3*j + 2, total, report.numeric)
+            prev = total
+    if samples:
+        ws.autofilter(3, 0, len(samples) + 3, last_col)
+    ws.write(5 + len(samples), 0, 'Раздел камер:')
+    ws.write(5 + len(samples), 1, cfg['mills'][0]['chambers'][0]['length_m'])
+    ws.write(6 + len(samples), 0, 'Профиль:')
+    ws.write(6 + len(samples), 1, profile)
+    ws.write(7 + len(samples), 0, 'Проверка проводится по расчётным значениям, а не по протоколу физиспытаний.')
+
+
+def _write_shift_sheets(report, cfg, cancel_event):
+    # Старые конфигурации до внедрения смен не содержат календаря работы.
+    # Не подменяем его вымышленными днями и не обрезаем производственный график Q(t).
+    if 'simulation_days' not in cfg or 'simulation_hours_per_day' not in cfg:
+        profile=profile_name(cfg)
+        note='Не рассчитано: для сравнения смен задайте дни и часы работы в интерфейсе.'
+        report.sheet('Симуляция_смен', [{'Состояние':note}])
+        report.sheet('Коррекция_загрузки', [{'Состояние':note}])
+        report.sheet('Границы_цемента', [
+            {'Профиль':profile,'Показатель':key,
+             'Минимум':bound.get('min'),'Максимум':bound.get('max'),
+             'Тип':'Технологическая карта из HTML (не ГОСТ)'}
+            for key,bound in PROFILES[profile].items()
+        ] or [{'Профиль':profile,'Показатель':'Нет ограничений'}])
+        return
+    result=simulate_operation_timeline(cfg, optimize=True, observations=85, cancel_event=cancel_event)
+    baseline=result['baseline']
+    improved={round(row['hour'],8):row for row in (result.get('optimized') or [])}
+    rows=[]
+    for b in baseline:
+        a=improved.get(round(b['hour'],8))
+        rows.append({
+            'Наработка, ч':b['hour'],
+            'Рабочий день / час':operation_day(b['hour'],result['hours_per_day']),
+            'R0,08 без':_quality_value(b, 'r008'), 'R0,08 после':_quality_value(a, 'r008') if a else None,
+            'R0,045 без':_quality_value(b, 'r0045'), 'R0,045 после':_quality_value(a, 'r0045') if a else None,
+            'Блейн без (модель)':_quality_value(b, 'blaine_proxy'),
+            'Блейн после (модель)':_quality_value(a, 'blaine_proxy') if a else None,
+            'Q, т/ч':b['throughput'],
+            'Без операции в норме':b['ok'],
+            'После операции в норме':a['ok'] if a else None,
+        })
+    ws,cols,last=report.sheet('Симуляция_смен',rows)
+    if len(rows)>1:
+        for name,src,dst,place,units in (
+            ('R0,08','R0,08 без','R0,08 после','O2','%'),
+            ('R0,045','R0,045 без','R0,045 после','O22','%'),
+            ('Блейн (прокси)','Блейн без (модель)','Блейн после (модель)','O42','см²/г')):
+            traces=[(cols.index(src),'Без операции')]
+            if improved:
+                traces.append((cols.index(dst),'После операции'))
+            report.line(ws,name+': сравнение',0,traces,last,cell=place,y_label=units)
+    table = []
+    for act in result['actions']:
+        r=act['target']
+        pcs=int(act['pieces'])
+        table.append({'Состояние':result['status'],
+                'Операция':'Догрузка' if act['direction']=='add' else 'Выгрузка',
+                'Час работы':act['hour'],
+                'День / час':operation_day(act['hour'],result['hours_per_day']),
+                'Камера':r['chamber'],'Тип':r['type'],
+                'Материал':r['material'],'Диаметр, мм':r['diameter_mm'],
+                'Масса, т':act['tons'],'Количество, шт':pcs,
+                'В пределах целей после, ч':act['valid_hours']})
+    if not table:
+        table = [{'Состояние':result['status'],'Операция':'Нет'}]
+    ws,_,last=report.sheet('Коррекция_загрузки',table)
+    ws.write(last+2,0,'Источник диапазонов: сохранённый HTML; технологические цели, не обязательные требования ГОСТ.')
+    ws.write(last+3,0,'Надёжность: модель не прошла полную заводскую калибровку; Блейн расчётный.')
+    ws.write(last+4,0,'Фактический выпуск рассчитан по материальному балансу с учётом предела подачи по загрузке.')
+    ws.write(last+5,0,'Нормативы проверяются по дискретным контрольным точкам, а не в непрерывном времени.')
+    ws.write(last+6,0,f'Проверено вариантов операций: {result["evaluated"]}')
+    ws, _, last = report.sheet('Границы_цемента', [
+        {'Профиль':result['profile'],'Показатель':key,
+         'Минимум':bound.get('min'),'Максимум':bound.get('max'),
+         'Тип':'Технологическая карта из HTML (не ГОСТ)'}
+        for key,bound in PROFILES[result['profile']].items()
+    ] or [{'Профиль':result['profile'],'Показатель':'Нет ограничений'}])
+    # История событий с рабочим часом и днём наработки.
+    for sheet,key in (('Изменения_цемента','cement_changes'),
+                      ('Изменения_тел','media_changes'),
+                      ('Изменения_параметров','parameter_changes')):
+        entries=result.get(key,[])
+        report.sheet(sheet,entries if entries else [{'Состояние':'Изменений нет'}])

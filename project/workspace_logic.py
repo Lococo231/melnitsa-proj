@@ -55,18 +55,22 @@ def overview_series(result: dict) -> list[dict]:
     ]
 
 
-def recommendation(result: dict, cfg: dict) -> dict:
+def recommendation(result: dict, cfg: dict | None = None) -> dict:
     """Explain the bounded optimizer result and the true blocker, if any."""
     analysis_hours(result)
     actions = result.get('actions') or ([] if not result.get('action') else [result['action']])
     bad = result.get('first_bad')
     if bad is None:
-        headline = 'Во все контрольные часы показатели соответствуют заданным целям.'
+        headline = 'На контрольных точках отклонений от применимых целей нет.'
         reason = ('Коррекция загрузки не требуется. Износ и выпуск прогнозируются только '
                   'в рамках используемой эмпирической модели.')
         return dict(headline=headline, reason=reason, actions=[], feasible=True)
     violations = ', '.join(str(x) for x in bad.get('violations', []))
     when = float(bad['hour'])
+    if not result.get('search_requested', True):
+        return dict(headline=f'Первое отклонение на {when:g} ч. {violations}.',
+                    reason='Для подбора операций нажмите «Подобрать план» на вкладке «Симуляция работы».',
+                    actions=[], feasible=False)
     if actions:
         duration = float(actions[0].get('valid_hours', 0.0))
         headline = f'Подобрано операций: {len(actions)}. Действуют с часа {actions[0]["hour"]:g}.'
