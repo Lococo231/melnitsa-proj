@@ -1,4 +1,3 @@
-use crate::config::Config;
 use crate::model::{self, EDGES, N, Point};
 use crate::timeline::{Row, Segment, TARGET_LABELS};
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -657,80 +656,6 @@ pub fn spatial(ui: &mut Ui, id: &str, points: &[Point], sieves: &[f64], mode: us
                         }
                     }
                 });
-        }
-    }
-}
-
-pub fn schematic(
-    ui: &mut Ui,
-    cfg: &Config,
-    quality: &crate::model::Quality,
-    time: f64,
-    chamber: usize,
-) {
-    let mill = &cfg.mills[0];
-    let inlet = ui.available_width();
-    let (a, painter) = ui.allocate_painter(egui::vec2(inlet, 210.), egui::Sense::hover());
-    let r = a.rect.shrink(8.);
-    let height = (r.width() / mill.length_m as f32 * mill.diameter_m as f32).min(r.height() * 0.85);
-    let width = height / mill.diameter_m as f32 * mill.length_m as f32;
-    let drum = egui::Rect::from_center_size(r.center(), egui::vec2(width, height));
-    painter.rect_stroke(
-        drum,
-        2.,
-        egui::Stroke::new(1.5_f32, COLORS[2]),
-        egui::StrokeKind::Inside,
-    );
-    for point in quality.points.iter().filter(|p| p.fill.is_some()) {
-        let x = drum.left() + drum.width() * (point.position_m / mill.length_m) as f32;
-        let fill = point.fill.unwrap_or_default().clamp(0., 1.) as f32;
-        let bin = egui::Rect::from_min_max(
-            egui::pos2(
-                (x - drum.width() * 0.24 / mill.length_m as f32).max(drum.left()),
-                drum.bottom() - fill * drum.height(),
-            ),
-            egui::pos2(x.min(drum.right()), drum.bottom()),
-        );
-        painter.rect_filled(bin, 0., COLORS[(point.chamber - 1) % COLORS.len()]);
-    }
-    if mill.chambers.len() == 2 {
-        let first = mill.chambers[0].length_m;
-        for position in [first, first + mill.diaphragm_m] {
-            let x = drum.left() + drum.width() * (position / mill.length_m) as f32;
-            painter.line_segment(
-                [egui::pos2(x, drum.top()), egui::pos2(x, drum.bottom())],
-                egui::Stroke::new(1.3_f32, COLORS[2]),
-            );
-        }
-    }
-    let (a, painter) = ui.allocate_painter(egui::vec2(inlet, 240.), egui::Sense::hover());
-    let center = a.rect.center();
-    let radius = a.rect.width().min(a.rect.height()) * 0.45;
-    painter.circle_stroke(center, radius, egui::Stroke::new(1.5_f32, COLORS[2]));
-    if let Some(ch) = quality.chambers.get(chamber - 1) {
-        let angle = (time * mill.rpm * std::f64::consts::TAU / 60.) as f32;
-        let position = |x: f32, y: f32| {
-            center
-                + egui::vec2(
-                    x * angle.cos() - y * angle.sin(),
-                    x * angle.sin() + y * angle.cos(),
-                )
-        };
-        let target = ch.fill.clamp(0., 1.);
-        let pitch = radius * 0.17;
-        for x in -5..=5 {
-            for y in -5..=5 {
-                let point = egui::vec2(x as f32 * pitch, y as f32 * pitch);
-                if point.length() < radius - pitch / 2.
-                    && point.y > radius * (1. - 2. * target as f32)
-                {
-                    painter.circle_filled(
-                        position(point.x, point.y),
-                        pitch * 0.43,
-                        COLORS[chamber - 1],
-                    );
-                }
-            }
         }
     }
 }

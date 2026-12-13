@@ -4,11 +4,13 @@ mod analysis_tools;
 mod app;
 mod charts;
 mod config;
+mod cuts;
 mod database;
 mod editor;
 mod files;
 mod legacy;
 mod model;
+mod report;
 mod timeline;
 
 use anyhow::{Result, ensure};

@@ -13,6 +13,10 @@ use serde_json::Value;
 struct Saved {
     snapshot: Value,
     #[serde(default)]
+    recorded_at: Option<String>,
+    #[serde(default)]
+    timestamp: Option<String>,
+    #[serde(default)]
     plan: Option<SavedPlans>,
     result: SavedRun,
 }
@@ -77,9 +81,26 @@ struct SavedPlans {
     parameter_events: Vec<crate::config::ParameterEvent>,
     cement_events: Vec<crate::config::CementEvent>,
 }
+impl SavedPlans {
+    fn events(self) -> Vec<Event> {
+        self.manual_reloads
+            .into_iter()
+            .map(Event::Reload)
+            .chain(self.throughput_schedule.into_iter().map(Event::Feed))
+            .chain(self.parameter_events.into_iter().map(Event::Parameter))
+            .chain(self.cement_events.into_iter().map(Event::Cement))
+            .chain(self.media_events.into_iter().map(Event::Media))
+            .collect()
+    }
+}
 #[derive(Deserialize)]
 struct SavedRow {
     hour: f64,
+    media_mass_t: Option<f64>,
+    piece_count: Option<u64>,
+    rpm: Option<f64>,
+    power_kw: Option<f64>,
+    diameter_m: Option<f64>,
     profile: String,
     #[serde(default)]
     cement_shares: std::collections::BTreeMap<String, f64>,
@@ -182,16 +203,28 @@ pub fn segment(value: Value, previous: Option<&Segment>) -> Result<Segment> {
         last_feed_tph: old.last_feed_tph,
         last_out_tph: old.last_out_tph,
     };
-    let plans = run.final_state.consumed_plans.unwrap_or_default();
-    let consumed = plans
-        .manual_reloads
-        .into_iter()
-        .map(Event::Reload)
-        .chain(plans.throughput_schedule.into_iter().map(Event::Feed))
-        .chain(plans.parameter_events.into_iter().map(Event::Parameter))
-        .chain(plans.cement_events.into_iter().map(Event::Cement))
-        .chain(plans.media_events.into_iter().map(Event::Media))
-        .collect();
+    let applied = saved.plan.map(SavedPlans::events);
+    let consumed = run.final_state.consumed_plans.map_or_else(
+        || {
+            let Some(applied) = &applied else {
+                return vec![];
+            };
+            let mut configured = cfg.events();
+            let mut consumed: Vec<_> = previous
+                .into_iter()
+                .flat_map(|previous| &previous.final_state.consumed)
+                .filter_map(|event| {
+                    configured
+                        .iter()
+                        .position(|v| v == event)
+                        .map(|i| configured.remove(i))
+                })
+                .collect();
+            consumed.extend(applied.iter().cloned());
+            consumed
+        },
+        SavedPlans::events,
+    );
     let state = State {
         cohorts,
         material,
@@ -201,12 +234,46 @@ pub fn segment(value: Value, previous: Option<&Segment>) -> Result<Segment> {
         consumed,
         cement,
     };
-    let q_final = final_quality(
-        &cfg,
-        &state,
-        saved.plan.as_ref(),
-        previous,
+    let current_events = applied.as_ref().map_or_else(
+        || crate::timeline::segment_events(&state, previous),
+        |events| events.iter().collect(),
+    );
+    let parameters: Vec<_> = current_events
+        .into_iter()
+        .filter_map(|e| {
+            if let Event::Parameter(change) = e {
+                Some(change)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let operating_at = |hour| {
+        let mut operating = cfg.clone();
+        for e in crate::timeline::parameters_at(parameters.iter().copied(), hour) {
+            match e.parameter.as_str() {
+                "recycle_ratio" => operating.recycle_ratio = e.value,
+                "material_hold_t" => operating.material_hold_t = e.value,
+                _ => {
+                    crate::timeline::set_mill_parameter(
+                        &mut operating.mills[0],
+                        &e.parameter,
+                        e.value,
+                    );
+                }
+            }
+        }
+        operating
+    };
+    let mut operating = operating_at(last.hour);
+    archived_settings(&mut operating.mills[0], last)?;
+    operating.validate()?;
+    let q_final = model::snapshot(
+        &operating,
+        &state.cohorts,
         last.fresh_feed_tph,
+        &state.material,
+        true,
     )?;
     let two_chambers = cfg.mills[0].chambers.len() == 2;
     let last_index = run.baseline.len() - 1;
@@ -235,6 +302,11 @@ pub fn segment(value: Value, previous: Option<&Segment>) -> Result<Segment> {
         quality.clog = two_chambers.then_some(row.clog_fraction).flatten();
         quality.retained_t = two_chambers.then_some(row.retained_t).flatten();
         quality.material_t = row.material_hold_t;
+        let mut machine = cfg.mills[0].clone();
+        for change in crate::timeline::parameters_at(parameters.iter().copied(), row.hour) {
+            crate::timeline::set_mill_parameter(&mut machine, &change.parameter, change.value);
+        }
+        archived_settings(&mut machine, &row)?;
         if let Some(points) = row.spatial_fractions {
             if i == last_index {
                 for (p, archived) in quality.points.iter_mut().zip(points) {
@@ -260,6 +332,9 @@ pub fn segment(value: Value, previous: Option<&Segment>) -> Result<Segment> {
         }
         rows.push(Row {
             hour: row.hour,
+            machine: Some(machine),
+            archived_pieces: row.piece_count,
+            archived_media_t: row.media_mass_t,
             quality,
             cement,
             produced_t: row.production_t,
@@ -300,64 +375,38 @@ pub fn segment(value: Value, previous: Option<&Segment>) -> Result<Segment> {
                 hour,
                 operation: name.into(),
                 detail,
+                fields: row.as_object().cloned().unwrap_or_default(),
             });
         }
     }
     changes.sort_by(|a, b| a.hour.total_cmp(&b.hour));
     Ok(Segment {
         config: cfg,
+        recorded_at: saved.recorded_at.or(saved.timestamp),
+        applied_events: applied,
         rows,
         final_state: state,
         changes,
     })
 }
 
-fn final_quality(
-    cfg: &Config,
-    state: &State,
-    plan: Option<&SavedPlans>,
-    previous: Option<&Segment>,
-    feed: f64,
-) -> Result<Quality> {
-    let mut operating = cfg.clone();
-    let mut old = previous.map_or_else(Vec::new, |s| {
-        s.final_state.consumed.iter().collect::<Vec<_>>()
-    });
-    let mut parameters = Vec::new();
-    for e in &state.consumed {
-        if let Some(i) = old.iter().position(|v| *v == e) {
-            old.remove(i);
-        } else if let Event::Parameter(p) = e {
-            parameters.push(p);
-        }
-    }
-    if let Some(plan) = plan {
-        parameters = plan.parameter_events.iter().collect();
-    }
-    parameters.sort_by(|a, b| a.hour.total_cmp(&b.hour));
-    for e in parameters {
-        let m = &mut operating.mills[0];
-        match e.parameter.as_str() {
-            "rpm" => m.rpm = e.value,
-            "power_kw" => m.power_kw = e.value,
-            "recycle_ratio" => operating.recycle_ratio = e.value,
-            "material_hold_t" => operating.material_hold_t = e.value,
-            "diameter_m" => {
-                let old = std::mem::replace(&mut m.diameter_m, e.value);
-                for ch in &mut m.chambers {
-                    let before = ch.diameter_m.unwrap_or(old);
-                    ch.diameter_m = Some(if (before - old).abs() < 1e-6 {
-                        e.value
-                    } else {
-                        before.min(e.value)
-                    });
-                }
+fn archived_settings(mill: &mut crate::config::Mill, row: &SavedRow) -> Result<()> {
+    for (key, value, low, high) in [
+        ("diameter_m", row.diameter_m, 1., 10.),
+        ("rpm", row.rpm, 0., 40.),
+        ("power_kw", row.power_kw, 0., 30000.),
+    ] {
+        if let Some(value) = value {
+            ensure!(
+                (low..=high).contains(&value) && (key != "rpm" || value > 0.),
+                "Некорректный архивный параметр {key}"
+            );
+            if key != "diameter_m" || mill.diameter_m != value {
+                crate::timeline::set_mill_parameter(mill, key, value);
             }
-            _ => {}
         }
     }
-    operating.validate()?;
-    model::snapshot(&operating, &state.cohorts, feed, &state.material, true)
+    Ok(())
 }
 
 fn historical_quality(cfg: &Config, final_quality: &Quality, row: &SavedRow) -> Quality {

@@ -11,6 +11,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 mod data_ui;
+mod report_ui;
 use data_ui::{DbPanel, ToolsPanel};
 
 const DEBOUNCE: Duration = Duration::from_secs(1);
@@ -79,6 +80,7 @@ enum DataResult {
     Variants(Vec<analysis::ChargeVariant>),
     Journal(files::Journal),
     SavedRun(files::Journal, Option<String>),
+    ResumedJournal(files::Journal, usize),
     History(Vec<Value>, f64, String),
 }
 
@@ -111,12 +113,16 @@ pub struct App {
     space_mode: usize,
     spatial_hour: f64,
     animation_chamber: usize,
-    animation_started: Instant,
+    animation: Option<crate::cuts::Animation>,
+    animation_input: Option<Arc<crate::cuts::Input>>,
+    animation_cross: bool,
     animation_running: bool,
     formula_page: usize,
     other_chamber: Option<editor::ChamberDraft>,
     db: DbPanel,
     tools: ToolsPanel,
+    report: Option<report_ui::Dialog>,
+    report_retry: Option<report_ui::Dialog>,
 }
 
 impl App {
@@ -190,12 +196,16 @@ impl App {
             space_mode: 0,
             spatial_hour: 0.,
             animation_chamber: 1,
-            animation_started: Instant::now(),
+            animation: None,
+            animation_input: None,
+            animation_cross: false,
             animation_running: true,
             formula_page: 0,
             other_chamber: None,
             db: DbPanel::default(),
             tools: ToolsPanel::default(),
+            report: None,
+            report_retry: None,
         }
     }
 
@@ -206,6 +216,7 @@ impl App {
         }
         self.active_result = None;
         self.overview = None;
+        self.animation_input = None;
         self.recommendation = None;
         self.tools.fit = None;
         self.tools.variants.clear();
@@ -240,7 +251,17 @@ impl App {
                         let baseline = active.context("Сначала рассчитайте базовую траекторию")?;
                         Calculation::Plan(timeline::recommend(&cfg, previous, &baseline, cancel)?)
                     }
-                    _ => Calculation::Overview(Box::new(timeline::overview(&cfg, previous)?)),
+                    _ => {
+                        let mut row = timeline::overview(&cfg, previous)?;
+                        if row.machine.is_none()
+                            && let Some(segment) =
+                                previous.filter(|s| timeline::compatible(&cfg, s))
+                        {
+                            let prior = journal.current().iter().rev().nth(1);
+                            row.machine = Some(segment.mill_at(row.hour, prior));
+                        }
+                        Calculation::Overview(Box::new(row))
+                    }
                 })
             }),
             self.cfg_revision,
@@ -287,23 +308,41 @@ impl App {
             .map(Vec::as_slice)
     }
 
-    fn activate_series(&mut self, index: usize) -> Result<()> {
+    fn activate_series(&mut self, ctx: &egui::Context, index: usize) -> Result<()> {
         let local = self.journal.series.len();
-        let index = if index < local {
-            index
+        if index < local {
+            self.resume_series(index);
         } else {
-            let series = self
-                .viewed_series(index)
-                .context("Серия архива не найдена")?
-                .to_vec();
-            Arc::make_mut(&mut self.journal)
-                .merge(files::Journal {
-                    series: vec![series],
-                    active: Some(0),
-                    ..files::Journal::default()
-                })?
-                .context("Серия архива пуста")?
-        };
+            let archive = self
+                .archive_view
+                .clone()
+                .context("Серия архива не найдена")?;
+            let journal = self.journal.clone();
+            self.start_data(
+                ctx,
+                "Подготовка архивной серии",
+                move |_| {
+                    let series = archive
+                        .series
+                        .get(index - local)
+                        .context("Серия архива не найдена")?
+                        .clone();
+                    let mut journal = (*journal).clone();
+                    let index = journal
+                        .merge(files::Journal {
+                            series: vec![series],
+                            active: Some(0),
+                            ..files::Journal::default()
+                        })?
+                        .context("Серия архива пуста")?;
+                    Ok(DataResult::ResumedJournal(journal, index))
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn resume_series(&mut self, index: usize) {
         Arc::make_mut(&mut self.journal).active = Some(index);
         self.journal_view = None;
         self.journal_revision += 1;
@@ -318,7 +357,6 @@ impl App {
         self.invalidate();
         self.navigate(Page::Simulation);
         self.sim_tab = 0;
-        Ok(())
     }
 
     fn handle_jobs(&mut self, ctx: &egui::Context) {
@@ -329,7 +367,11 @@ impl App {
             self.calc = None;
             if current {
                 match result {
-                    Ok(Calculation::Overview(row)) => self.overview = Some(*row),
+                    Ok(Calculation::Overview(row)) => {
+                        self.animation_input =
+                            crate::cuts::Input::from_row(&self.cfg, &row).map(Arc::new);
+                        self.overview = Some(*row);
+                    }
                     Ok(Calculation::Run(segment, continuing)) => {
                         self.status = format!(
                             "Прогноз готов · {:.2} ч · {} контрольных точек",
@@ -347,11 +389,18 @@ impl App {
                 }
             }
         }
-        if let Some((job, revision, _)) = &self.data_job
+        if let Some((job, revision, title)) = &self.data_job
             && let Some(result) = job.poll()
         {
             let current = *revision == self.cfg_revision;
+            let retry = (*title == "Экспорт разделов")
+                .then(|| self.report_retry.take())
+                .flatten();
             self.data_job = None;
+            if let (Err(error), Some(mut dialog)) = (&result, retry) {
+                dialog.error = Some(format!("{error:#}"));
+                self.report = Some(dialog);
+            }
             match result {
                 Ok(DataResult::Status(s)) => self.status = s,
                 Ok(DataResult::Config(cfg)) => {
@@ -398,12 +447,24 @@ impl App {
                         .last()
                         .and_then(|s| s.rows.last())
                         .cloned();
+                    self.animation_input = self
+                        .overview
+                        .as_ref()
+                        .and_then(|row| crate::cuts::Input::from_row(&self.cfg, row))
+                        .map(Arc::new);
                     self.recommendation = None;
                     self.status =
                         sync.unwrap_or_else(|| "Отрезок записан в локальный журнал".into());
                     self.active_result = None;
                     self.overview_pending = None;
                     self.forecast_pending = None;
+                }
+                Ok(DataResult::ResumedJournal(journal, index)) if current => {
+                    self.journal = Arc::new(journal);
+                    self.resume_series(index);
+                }
+                Ok(DataResult::ResumedJournal(_, _)) => {
+                    self.status = "Исходные данные изменились. Повторите выбор серии.".into();
                 }
                 Ok(DataResult::Journal(journal)) => {
                     if let Err(e) = self.import_journal(journal) {
@@ -420,10 +481,9 @@ impl App {
             }
         }
         if self.calc.is_none()
-            && !self
-                .data_job
-                .as_ref()
-                .is_some_and(|(_, _, title)| *title == "Запись отрезка")
+            && !self.data_job.as_ref().is_some_and(|(_, _, title)| {
+                matches!(*title, "Запись отрезка" | "Подготовка архивной серии")
+            })
             && !ctx.input(|i| i.pointer.any_down())
         {
             let now = Instant::now();
@@ -449,9 +509,55 @@ impl App {
 
     fn navigate(&mut self, page: Page) {
         if self.page != page {
+            if page != Page::Animation
+                && let Some(animation) = &mut self.animation
+            {
+                animation.pause();
+            }
             self.page = page;
             if page == Page::Simulation && self.active_result.is_none() {
                 self.forecast_pending = Some(Instant::now() + DEBOUNCE);
+            }
+        }
+    }
+
+    fn cut_panel(&mut self, ui: &mut Ui) {
+        use crate::cuts::{Animation, View};
+        ui.heading("Разрезы мельницы");
+        ui.label("Демонстрация движения с увеличенными телами и частицами");
+        let chambers = self.cfg.mills[0].chambers.len();
+        self.animation_chamber = self.animation_chamber.clamp(1, chambers);
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.animation_cross, false, "Продольный разрез");
+            ui.selectable_value(&mut self.animation_cross, true, "Поперечный разрез");
+            if self.animation_cross && chambers > 1 {
+                for i in 1..=chambers {
+                    ui.selectable_value(&mut self.animation_chamber, i, format!("Камера {i}"));
+                }
+            }
+            ui.checkbox(&mut self.animation_running, "Анимация");
+        });
+        if self.animation.is_none() {
+            match Animation::new(ui.ctx().clone()) {
+                Ok(animation) => self.animation = Some(animation),
+                Err(e) => {
+                    self.error = Some(format!("Не удалось открыть анимацию: {e}"));
+                    return;
+                }
+            }
+        }
+        let view = if self.animation_cross {
+            View::Cross(self.animation_chamber - 1)
+        } else {
+            View::Axial
+        };
+        if let Some(animation) = &mut self.animation {
+            if let Some(input) = self.animation_input.clone() {
+                animation.update(Some(input), view, self.animation_running);
+                animation.show(ui);
+            } else {
+                animation.pause();
+                ui.label("Текущий разрез появится после расчёта.");
             }
         }
     }
@@ -518,6 +624,10 @@ impl App {
                             move |_| Ok(DataResult::Lab(Box::new(files::lab_json(&path, cfg)?))),
                         );
                     }
+                }
+                if ui.button("Экспорт выбранных данных…").clicked() {
+                    ui.close();
+                    self.report = Some(report_ui::Dialog::open(self.page));
                 }
                 let in_journal = self.page == Page::Journal;
                 let viewed = if in_journal {
@@ -607,10 +717,9 @@ impl App {
     fn simulation(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let busy = self.calc.is_some();
-        let saving = self
-            .data_job
-            .as_ref()
-            .is_some_and(|(_, _, title)| *title == "Запись отрезка");
+        let saving = self.data_job.as_ref().is_some_and(|(_, _, title)| {
+            matches!(*title, "Запись отрезка" | "Подготовка архивной серии")
+        });
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -706,7 +815,7 @@ impl App {
                             }
                             if ui.button("Добавить операции в план").clicked() { apply = Some(plan.actions.clone()); }
                         } else {
-                            ui.label(if plan.evaluated == 0 { "На базовой траектории отклонений нет." } else { "Среди проверенных вариантов соответствие целям не найдено." });
+                            ui.label(plan.empty_status(self.active_result.as_ref().map(|(segment, _)| segment)));
                         }
                     } else { ui.label("Команда «Подобрать план» проверяет до трёх операций с мелющими телами."); }
                     if let Some(events) = apply { self.cfg.media_events.extend(events); self.sim_tab = 1; true } else { false }
@@ -753,9 +862,14 @@ impl App {
             ui.ctx().request_repaint();
         }
         if let Some(index) = active
-            && ui.button("Продолжить эту серию").clicked()
+            && ui
+                .add_enabled(
+                    self.data_job.is_none() && self.calc.is_none(),
+                    egui::Button::new("Продолжить эту серию"),
+                )
+                .clicked()
         {
-            if let Err(e) = self.activate_series(index) {
+            if let Err(e) = self.activate_series(ui.ctx(), index) {
                 self.error = Some(format!("{e:#}"));
             }
             return;
@@ -869,16 +983,23 @@ fn space_plot(
             .fixed_decimals(2),
     );
     tabs(ui, mode, &["Остатки", "Тепловая карта", "Таблица фракций"]);
-    let selected = segments
+    let rows = segments
         .iter()
         .enumerate()
-        .flat_map(|(i, s)| s.rows.iter().map(move |r| (r.hour + offset(i), r)))
-        .filter(|(_, row)| !row.quality.points.is_empty())
-        .min_by(|(a, _), (b, _)| (a - *hour).abs().total_cmp(&(b - *hour).abs()));
+        .flat_map(|(i, s)| s.rows.iter().map(move |r| (r.hour + offset(i), r)));
+    let selected = nearest_spatial(rows, *hour);
     if let Some((at, row)) = selected {
         ui.label(format!("Расчётная точка {at:.2} ч"));
         charts::spatial(ui, id, &row.quality.points, sieves, *mode);
     }
+}
+
+fn nearest_spatial<'a>(
+    rows: impl Iterator<Item = (f64, &'a timeline::Row)>,
+    hour: f64,
+) -> Option<(f64, &'a timeline::Row)> {
+    rows.filter(|(_, r)| !r.quality.points.is_empty())
+        .min_by(|(a, _), (b, _)| (a - hour).abs().total_cmp(&(b - hour).abs()))
 }
 
 use egui::ScrollArea;
@@ -924,8 +1045,10 @@ impl eframe::App for App {
                 } else if let Some((job, _, title)) = &self.data_job {
                     ui.spinner();
                     ui.label(*title);
-                    if matches!(*title, "Калибровка" | "Обратная оценка")
-                        && ui.button("Отменить").clicked()
+                    if matches!(
+                        *title,
+                        "Калибровка" | "Обратная оценка" | "Экспорт разделов"
+                    ) && ui.button("Отменить").clicked()
                     {
                         job.cancel.store(true, Ordering::Relaxed);
                     }
@@ -937,10 +1060,9 @@ impl eframe::App for App {
                 }
             });
         });
-        let saving = self
-            .data_job
-            .as_ref()
-            .is_some_and(|(_, _, title)| *title == "Запись отрезка");
+        let saving = self.data_job.as_ref().is_some_and(|(_, _, title)| {
+            matches!(*title, "Запись отрезка" | "Подготовка архивной серии")
+        });
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_enabled_ui(!saving, |ui| match self.page {
                 Page::Simulation => self.simulation(ui),
@@ -987,39 +1109,7 @@ impl eframe::App for App {
                                     self.invalidate();
                                 }
                             }
-                            Page::Animation => {
-                                ui.heading("Продольный и поперечный разрезы");
-                                ui.label("Схема заполнения по выбранному расчётному состоянию");
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.checkbox(&mut self.animation_running, "Вращение");
-                                    for i in 1..=self.cfg.mills[0].chambers.len() {
-                                        ui.selectable_value(
-                                            &mut self.animation_chamber,
-                                            i,
-                                            format!("Камера {i}"),
-                                        );
-                                    }
-                                });
-                                self.animation_chamber =
-                                    self.animation_chamber.min(self.cfg.mills[0].chambers.len());
-                                if let Some(row) = &self.overview {
-                                    let seconds = if self.animation_running {
-                                        self.animation_started.elapsed().as_secs_f64()
-                                    } else {
-                                        0.
-                                    };
-                                    charts::schematic(
-                                        ui,
-                                        &self.cfg,
-                                        &row.quality,
-                                        seconds,
-                                        self.animation_chamber,
-                                    );
-                                    if self.animation_running {
-                                        ctx.request_repaint_after(Duration::from_millis(32));
-                                    }
-                                }
-                            }
+                            Page::Animation => self.cut_panel(ui),
                             Page::Database => self.database_panel(ui),
                             Page::Tools => self.tools_panel(ui),
                             Page::Help => {
@@ -1062,5 +1152,6 @@ impl eframe::App for App {
                 }
             });
         });
+        self.report_dialog(ctx);
     }
 }

@@ -192,6 +192,35 @@ impl Default for Journal {
     }
 }
 
+fn series_fingerprint(segments: &[Segment]) -> Result<[u8; 32]> {
+    let mut hash = sha2::Sha256::new();
+    for segment in segments {
+        let mut value = serde_json::to_value(segment)?;
+        if let Some(object) = value.as_object_mut() {
+            object.remove("recorded_at");
+            object.remove("applied_events");
+        }
+        if let Some(changes) = value["changes"].as_array_mut() {
+            for change in changes {
+                if let Some(object) = change.as_object_mut() {
+                    object.remove("fields");
+                }
+            }
+        }
+        if let Some(rows) = value["rows"].as_array_mut() {
+            for row in rows {
+                if let Some(object) = row.as_object_mut() {
+                    object.remove("machine");
+                    object.remove("archived_pieces");
+                    object.remove("archived_media_t");
+                }
+            }
+        }
+        hash.update(serde_json::to_vec(&value)?);
+    }
+    Ok(hash.finalize().into())
+}
+
 impl Journal {
     pub fn path() -> Option<PathBuf> {
         std::env::var_os("LOCALAPPDATA")
@@ -270,16 +299,20 @@ impl Journal {
             .active
             .or_else(|| incoming.series.len().checked_sub(1));
         for (i, series) in incoming.series.into_iter().enumerate() {
-            let bytes = serde_json::to_vec(&series)?;
-            let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+            let digest = series_fingerprint(&series)?;
             let mut matching = None;
             for (j, current) in self.series.iter().enumerate() {
                 if current.len() == series.len()
                     && current.first().map(|s| &s.config.mills[0].name)
                         == series.first().map(|s| &s.config.mills[0].name)
+                    && current.iter().zip(&series).all(|(a, b)| {
+                        a.recorded_at
+                            .as_ref()
+                            .zip(b.recorded_at.as_ref())
+                            .is_none_or(|(a, b)| a == b)
+                    })
                 {
-                    let comparable: [u8; 32] =
-                        sha2::Sha256::digest(serde_json::to_vec(current)?).into();
+                    let comparable = series_fingerprint(current)?;
                     if comparable == digest {
                         matching = Some(j);
                         break;
@@ -316,7 +349,9 @@ impl Journal {
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
-    pub fn commit(&mut self, segment: Segment, continuing: bool, path: &Path) -> Result<()> {
+    pub fn commit(&mut self, mut segment: Segment, continuing: bool, path: &Path) -> Result<()> {
+        segment.recorded_at =
+            Some(chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
         if continuing {
             let i = self.active.context("Продолжаемая серия отсутствует")?;
             self.series[i].push(segment);
@@ -340,6 +375,11 @@ impl Journal {
 pub fn export_xlsx(path: &Path, segments: &[Segment]) -> Result<()> {
     ensure!(!segments.is_empty(), "Нет отрезков для выгрузки");
     let mut book = Workbook::new();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    book.set_tempdir(parent)?;
     let sheet = book.add_worksheet().set_name("Показатели")?;
     sheet.write_row(
         0,

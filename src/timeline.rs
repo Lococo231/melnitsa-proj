@@ -105,6 +105,12 @@ pub fn target_checks(quality: &Quality, cement: &CementState, target: f64) -> ([
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Row {
     pub hour: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<crate::config::Mill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_pieces: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_media_t: Option<f64>,
     pub quality: Quality,
     pub cement: CementState,
     pub produced_t: f64,
@@ -132,10 +138,16 @@ pub struct Change {
     pub hour: f64,
     pub operation: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub fields: serde_json::Map<String, serde_json::Value>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Segment {
     pub config: Config,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_events: Option<Vec<Event>>,
     pub rows: Vec<Row>,
     pub final_state: State,
     pub changes: Vec<Change>,
@@ -144,7 +156,85 @@ impl Segment {
     pub fn hours(&self) -> f64 {
         self.config.end()
     }
+
+    pub(crate) fn plan_events(&self, previous: Option<&Segment>) -> Vec<&Event> {
+        self.applied_events.as_ref().map_or_else(
+            || segment_events(&self.final_state, previous),
+            |events| events.iter().collect(),
+        )
+    }
+
+    pub(crate) fn mill_at(&self, hour: f64, previous: Option<&Segment>) -> crate::config::Mill {
+        let parameters = self.plan_events(previous).into_iter().filter_map(|e| {
+            if let Event::Parameter(change) = e {
+                Some(change)
+            } else {
+                None
+            }
+        });
+        let mut mill = self.config.mills[0].clone();
+        for change in parameters_at(parameters, hour) {
+            set_mill_parameter(&mut mill, &change.parameter, change.value);
+        }
+        mill
+    }
 }
+
+pub(crate) fn segment_events<'a>(state: &'a State, previous: Option<&Segment>) -> Vec<&'a Event> {
+    let old = previous.map_or(&[][..], |s| s.final_state.consumed.as_slice());
+    if let Some(new) = state.consumed.strip_prefix(old) {
+        return new.iter().collect();
+    }
+    let mut consumed: Vec<_> = old.iter().collect();
+    state
+        .consumed
+        .iter()
+        .filter(|event| {
+            if let Some(i) = consumed.iter().position(|old| old == event) {
+                consumed.remove(i);
+                false
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn parameters_at<'a>(
+    events: impl Iterator<Item = &'a crate::config::ParameterEvent>,
+    hour: f64,
+) -> Vec<&'a crate::config::ParameterEvent> {
+    let mut ordered: Vec<_> = events
+        .filter(|e| hour_key(e.hour) <= hour_key(hour))
+        .collect();
+    ordered.sort_by_key(|e| hour_key(e.hour));
+    ordered
+}
+
+pub(crate) fn set_mill_parameter(
+    mill: &mut crate::config::Mill,
+    key: &str,
+    value: f64,
+) -> Option<f64> {
+    Some(match key {
+        "rpm" => std::mem::replace(&mut mill.rpm, value),
+        "power_kw" => std::mem::replace(&mut mill.power_kw, value),
+        "diameter_m" => {
+            let previous = std::mem::replace(&mut mill.diameter_m, value);
+            for chamber in &mut mill.chambers {
+                let old = chamber.diameter_m.unwrap_or(previous);
+                chamber.diameter_m = Some(if (old - previous).abs() < 1e-6 {
+                    value
+                } else {
+                    old.min(value)
+                });
+            }
+            previous
+        }
+        _ => return None,
+    })
+}
+
 struct Runtime {
     cfg: Config,
     cohorts: Vec<Cohort>,
@@ -322,13 +412,38 @@ impl Runtime {
                 }
                 .into(),
                 detail: format!("{} · {n} шт. · {mass:.4} т", media.target.label()),
+                fields: serde_json::Map::from_iter([
+                    ("Камера".into(), media.target.chamber.into()),
+                    ("Диаметр, мм".into(), media.target.diameter_mm.into()),
+                    (
+                        "Изменение, т".into(),
+                        (if media.direction == Direction::Remove {
+                            -mass
+                        } else {
+                            mass
+                        })
+                        .into(),
+                    ),
+                    (
+                        "Изменение, шт".into(),
+                        (if media.direction == Direction::Remove {
+                            -(n as i64)
+                        } else {
+                            n as i64
+                        })
+                        .into(),
+                    ),
+                ]),
             });
         }
+        let mut fields = serde_json::Map::new();
         let (operation, detail) = match event {
             Event::Cement(e) => {
                 let profile = self.transition.initial.profile.clone();
                 self.transition
                     .change(&e.profile, hour, self.cfg.cement_transition_h);
+                fields.insert("Марка до".into(), profile.clone().into());
+                fields.insert("Марка после".into(), e.profile.clone().into());
                 ("Смена марки", format!("{profile} → {}", e.profile))
             }
             Event::Feed(e) if self.schedule_active => {
@@ -337,6 +452,8 @@ impl Runtime {
                 if hour == 0. {
                     self.default_target = e.tph;
                 }
+                fields.insert("Было, т/ч".into(), old.into());
+                fields.insert("Стало, т/ч".into(), e.tph.into());
                 ("График подачи", format!("{old:.2} → {:.2} т/ч", e.tph))
             }
             Event::Feed(_) => ("График подачи", "Действует явная уставка оператора".into()),
@@ -348,34 +465,29 @@ impl Runtime {
                     .map(|p| p.1)
                     .unwrap_or(&e.parameter);
                 let value = e.value;
-                let old = match e.parameter.as_str() {
-                    "diameter_m" => {
-                        let previous = std::mem::replace(&mut mill.diameter_m, value);
-                        for ch in &mut mill.chambers {
-                            let old = ch.diameter_m.unwrap_or(previous);
-                            ch.diameter_m = Some(if (old - previous).abs() < 1e-6 {
-                                value
-                            } else {
-                                old.min(value)
-                            });
+                let old = if let Some(old) = set_mill_parameter(mill, &e.parameter, value) {
+                    old
+                } else {
+                    match e.parameter.as_str() {
+                        "fresh_feed_tph" => {
+                            self.schedule_active = false;
+                            self.cfg.throughput_mode = MEASURED.into();
+                            self.cfg.fresh_feed_tph = value;
+                            self.default_target = value;
+                            std::mem::replace(&mut self.requested, value)
                         }
-                        previous
+                        "recycle_ratio" => std::mem::replace(&mut self.cfg.recycle_ratio, value),
+                        "material_hold_t" => {
+                            std::mem::replace(&mut self.cfg.material_hold_t, value)
+                        }
+                        "moisture_pct" => std::mem::replace(&mut self.cfg.moisture_pct, value),
+                        "temperature_c" => std::mem::replace(&mut self.cfg.temperature_c, value),
+                        _ => bail!("Недопустимый параметр"),
                     }
-                    "rpm" => std::mem::replace(&mut mill.rpm, value),
-                    "power_kw" => std::mem::replace(&mut mill.power_kw, value),
-                    "fresh_feed_tph" => {
-                        self.schedule_active = false;
-                        self.cfg.throughput_mode = MEASURED.into();
-                        self.cfg.fresh_feed_tph = value;
-                        self.default_target = value;
-                        std::mem::replace(&mut self.requested, value)
-                    }
-                    "recycle_ratio" => std::mem::replace(&mut self.cfg.recycle_ratio, value),
-                    "material_hold_t" => std::mem::replace(&mut self.cfg.material_hold_t, value),
-                    "moisture_pct" => std::mem::replace(&mut self.cfg.moisture_pct, value),
-                    "temperature_c" => std::mem::replace(&mut self.cfg.temperature_c, value),
-                    _ => bail!("Недопустимый параметр"),
                 };
+                fields.insert("Переменная".into(), label.into());
+                fields.insert("Было".into(), old.into());
+                fields.insert("Стало".into(), value.into());
                 (
                     "Изменение параметра",
                     format!("{label} · {old:.3} → {value:.3}"),
@@ -387,6 +499,7 @@ impl Runtime {
             hour,
             operation: operation.into(),
             detail,
+            fields,
         })
     }
     fn row(&self, hour: f64, spatial: bool, media_details: bool) -> Result<Row> {
@@ -414,6 +527,9 @@ impl Runtime {
         };
         Ok(Row {
             hour,
+            machine: self.cfg.mills.first().cloned(),
+            archived_pieces: None,
+            archived_media_t: None,
             quality,
             cement,
             produced_t: self.produced_t,
@@ -524,7 +640,7 @@ pub fn simulate(cfg: &Config, previous: Option<&Segment>, cancel: &AtomicBool) -
             runtime.advance(hour_value(clock.ticks[i + 1] - tick))?;
         }
     }
-    consumed.extend(pending);
+    consumed.extend(pending.iter().cloned());
     let state = State {
         cohorts: runtime.cohorts,
         material: runtime.material,
@@ -538,6 +654,8 @@ pub fn simulate(cfg: &Config, previous: Option<&Segment>, cancel: &AtomicBool) -
     config.horizon_h = cfg.end();
     Ok(Segment {
         config,
+        recorded_at: None,
+        applied_events: Some(pending),
         rows,
         final_state: state,
         changes,
@@ -550,6 +668,18 @@ pub struct Recommendation {
     pub valid_from: Option<f64>,
     pub duration: f64,
     pub evaluated: usize,
+}
+
+impl Recommendation {
+    pub fn empty_status(&self, baseline: Option<&Segment>) -> &'static str {
+        if baseline.is_some_and(|s| s.rows.iter().all(Row::compliant)) {
+            "На базовой траектории отклонений нет."
+        } else if self.evaluated == 0 {
+            "Среди доступных фракций отсутствуют операции для проверки."
+        } else {
+            "Среди проверенных вариантов соответствие целям не найдено."
+        }
+    }
 }
 
 fn candidates(cfg: &Config, runtime: &Runtime, hour: f64) -> Result<Vec<MediaEvent>> {
