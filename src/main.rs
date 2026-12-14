@@ -8,6 +8,8 @@ mod cuts;
 mod database;
 mod editor;
 mod files;
+mod formulas;
+mod help;
 mod legacy;
 mod model;
 mod report;

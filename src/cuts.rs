@@ -231,7 +231,7 @@ impl Charge {
                 contacts(&mut self.balls, bounce, true);
             }
         }
-        for _ in 0..24 {
+        for _ in 0..128 {
             for b in &mut self.balls {
                 wall(b, 0., 0.);
             }
@@ -287,7 +287,9 @@ fn contacts(balls: &mut [Ball], bounce: f64, impulse: bool) -> bool {
             } else {
                 (1., 0.)
             };
-            let correction = (r - distance) * 0.5;
+            // A small clearance prevents neighbouring corrections undoing each other in a packed bed.
+            let clearance = if impulse { 0. } else { GAP * 1.5 };
+            let correction = (r - distance + clearance) * 0.5;
             a.x -= correction * nx;
             a.y -= correction * ny;
             b.x += correction * nx;
@@ -314,6 +316,7 @@ struct Grain {
 }
 
 struct Motion {
+    axial_angle: f64,
     charges: Vec<Charge>,
     grains: Vec<Grain>,
 }
@@ -332,7 +335,11 @@ impl Motion {
                 phase: (i * 17 % 97) as f64 * TAU / 97.,
             })
             .collect();
-        Self { charges, grains }
+        Self {
+            axial_angle: 0.,
+            charges,
+            grains,
+        }
     }
 
     fn step(&mut self, input: &Input, dt: f64, view: View) {
@@ -342,6 +349,7 @@ impl Motion {
             }
         } else {
             let dt = dt.clamp(0., 0.075);
+            self.axial_angle = (self.axial_angle + TAU * input.rpm / 60. * dt).rem_euclid(TAU);
             let flow = (input.feed + input.product) * 0.5;
             let speed = input.length * 0.07 * (flow / 72.).clamp(0., 2.3);
             let split = input.chambers[0].end;
@@ -499,7 +507,7 @@ fn run(rx: mpsc::Receiver<Update>, image: Arc<Mutex<Option<Frame>>>, ctx: egui::
         previous = now;
         if let (Some(motion), Some(input)) = (&motion, &input) {
             let (angle, balls, grains) = match view {
-                View::Axial => (0., vec![], motion.grains.clone()),
+                View::Axial => (motion.axial_angle, vec![], motion.grains.clone()),
                 View::Cross(chamber) => {
                     let Some(charge) = motion.charges.get(chamber) else {
                         continue;
@@ -521,6 +529,18 @@ fn run(rx: mpsc::Receiver<Update>, image: Arc<Mutex<Option<Frame>>>, ctx: egui::
     }
 }
 
+fn steel(p: &egui::Painter, xy: egui::Pos2, radius: f32) {
+    p.circle_filled(xy, radius, Color32::from_rgb(83, 110, 136));
+    p.circle_filled(xy - vec2(0.10, 0.12) * radius, radius * 0.81, MEDIA);
+    if radius >= 4. {
+        p.circle_filled(
+            xy - vec2(0.28, 0.32) * radius,
+            radius * 0.31,
+            Color32::from_rgb(205, 221, 231),
+        );
+    }
+}
+
 fn draw_cross(ui: &mut Ui, frame: &Frame, index: usize) {
     let ch = &frame.input.chambers[index];
     ui.label(format!(
@@ -531,10 +551,18 @@ fn draw_cross(ui: &mut Ui, frame: &Frame, index: usize) {
         frame.input.rpm
     ));
     let width = ui.available_width();
-    let height = ui.available_height().clamp(0., 455.);
+    let height = ui.available_height().max(0.);
     let (area, p) = ui.allocate_painter(vec2(width, height), egui::Sense::hover());
     let center = area.rect.center();
     let size = width.min(height) * 0.44;
+    if size < 12. {
+        return;
+    }
+    p.circle_stroke(
+        center,
+        size + 4.,
+        Stroke::new(6_f32, Color32::from_rgb(49, 71, 94)),
+    );
     p.circle_filled(center, size, Color32::from_rgb(26, 40, 54));
     p.circle_stroke(center, size, Stroke::new(1.6_f32, SHELL));
     for n in 0..24 {
@@ -542,31 +570,27 @@ fn draw_cross(ui: &mut Ui, frame: &Frame, index: usize) {
         let direction = vec2(angle.cos() as f32, angle.sin() as f32);
         p.line_segment(
             [
-                center + direction * (size - 5.),
-                center + direction * (size - 1.),
+                center + direction * (size + 1.),
+                center + direction * (size + 6.),
             ],
-            Stroke::new(1.4_f32, SHELL),
+            Stroke::new(1.5_f32, SHELL),
         );
+        if n == 0 {
+            p.circle_filled(center + direction * (size + 3.5), 4.5, GRAINS[1]);
+        }
     }
     for b in &frame.balls {
         let xy = center + vec2(b.x as f32, b.y as f32) * size;
         let radius = b.radius as f32 * size;
-        p.circle_filled(xy, radius, MEDIA);
-        if radius > 0.8 {
-            p.circle_stroke(
-                xy,
-                radius - 0.35,
-                Stroke::new(0.8_f32, Color32::from_rgb(92, 116, 137)),
-            );
-        }
+        steel(&p, xy, radius);
     }
 }
 
 fn draw_axial(ui: &mut Ui, frame: &Frame) {
     let input = &frame.input;
     ui.label(format!(
-        "Вход {:.2} т/ч  ·  Выпуск {:.2} т/ч",
-        input.feed, input.product
+        "Вход {:.2} т/ч  ·  Выпуск {:.2} т/ч  ·  {:.2} об/мин",
+        input.feed, input.product, input.rpm
     ));
     ui.horizontal_wrapped(|ui| {
         for (i, ch) in input.chambers.iter().enumerate() {
@@ -585,8 +609,11 @@ fn draw_axial(ui: &mut Ui, frame: &Frame) {
         }
     });
     let width = ui.available_width();
-    let height = ui.available_height().clamp(0., 380.);
+    let height = ui.available_height().max(0.);
     let (area, p) = ui.allocate_painter(vec2(width, height), egui::Sense::hover());
+    if height < 12. {
+        return;
+    }
     let span = area
         .rect
         .shrink2(vec2(20_f32.min(width * 0.1), 18_f32.min(height * 0.1)));
@@ -620,17 +647,22 @@ fn draw_axial(ui: &mut Ui, frame: &Frame) {
         let bed = chamber.height() * ch.fill.clamp(0., 0.65) as f32;
         let base = chamber.bottom();
         let nominal = ch.radii.get(ch.radii.len() / 2).copied().unwrap_or(0.) as f32;
-        let r = (nominal * half).min(bed * 0.45);
+        let r = (nominal * half).min(bed * 0.41);
         if r >= 0.9 {
-            let rows = (bed / (2.1 * r)) as usize;
-            let columns = (chamber.width() / (2.2 * r)).min(90.) as usize;
-            for row in 0..rows.min(16) {
-                for col in 0..columns {
-                    let px = chamber.left() + r * (1.1 + 2.2 * col as f32 + 1.1 * (row % 2) as f32);
-                    let py = base - r * (1.1 + 2.1 * row as f32);
-                    if px + r <= chamber.right() {
-                        p.circle_filled(pos2(px, py), r, MEDIA);
-                    }
+            let rows = ((bed / (2.35 * r)).floor() as usize).clamp(1, 16);
+            let columns = ((chamber.width() / (2.1 * r)) as usize).min(90);
+            // Each column lifts independently. Wider pitches keep the steel bodies apart.
+            for col in 0..columns {
+                let px = chamber.left() + chamber.width() * (col as f32 + 0.5) / columns as f32;
+                let phase = frame.angle * 3. + col as f64 * 2.4;
+                let lift = (0.5 - 0.5 * phase.cos()) as f32;
+                let pitch = (bed / rows as f32).min(3. * r);
+                for row in 0..rows {
+                    let py = base
+                        - r * 1.05
+                        - row as f32 * pitch
+                        - lift * (0.45 * r + 0.08 * row as f32 * pitch);
+                    steel(&p, pos2(px, py), r);
                 }
             }
         }
@@ -644,12 +676,14 @@ fn draw_axial(ui: &mut Ui, frame: &Frame) {
         {
             let fraction = (g.x / input.length).clamp(0., 1.);
             let grade = ((fraction * 5.) as usize).min(GRAINS.len() - 1);
-            let grain = (3.4 - grade as f32 * 0.55)
+            let grain = (4.6 - grade as f32 * 0.65)
                 .min((chamber.width().min(chamber.height()) * 0.1).max(0.));
             if grain < 0.5 {
                 continue;
             }
-            let y = chamber.top() + chamber.height() * (g.y + 0.06 * g.phase.sin()) as f32;
+            let height = chamber.height();
+            let y = (base - bed - height * (0.85 - g.y + 0.055 * g.phase.sin()) as f32)
+                .clamp(chamber.top() + grain, base - grain);
             let particle = pos2(
                 x(g.x).clamp(chamber.left() + grain, chamber.right() - grain),
                 y,

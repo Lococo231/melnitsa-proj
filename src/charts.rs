@@ -27,56 +27,24 @@ pub fn kpis(ui: &mut Ui, row: &Row, sieves: &[f64]) {
         }
     });
     let items = [
-        (
-            "Выпуск, т/ч",
-            Some(q.product_tph),
-            "Фактический поток продукта, оценка с учётом возврата.",
-        ),
-        ("R0,08, %", q.r008, "Полный остаток на сите 0,08 мм."),
-        ("R0,045, %", q.r0045, "Полный остаток на сите 0,045 мм."),
-        (
-            "Блейн расч., см²/г",
-            q.blaine,
-            "Оценка по геометрической поверхности частиц.",
-        ),
-        (
-            "Запас материала, т",
-            Some(q.material_t),
-            "Суммарный запас материала во всех зонах.",
-        ),
-        (
-            "Засорение, %",
-            q.clog.map(|v| v * 100.),
-            "Расчётное засорение межкамерного сита.",
-        ),
-        (
-            "F80, мкм",
-            Some(q.f80_um),
-            "Размер для 80% прохода питания.",
-        ),
-        ("P80, мкм", q.p80_um, "Размер для 80% прохода продукта."),
-        (
-            "Wi лаб., кВт·ч/т",
-            q.lab_wi,
-            "Индекс Бонда по протоколу или введённому измерению.",
-        ),
-        (
-            "Wi экспл., кВт·ч/т",
-            q.operating_wi,
-            "Оценка индекса по мощности и потоку модели.",
-        ),
-        (
-            "Нарастающий износ, т",
-            Some(row.wear_t),
-            "Абразивная потеря массы с начала серии.",
-        ),
+        ("Выпуск, т/ч", Some(q.product_tph)),
+        ("R0,08, %", q.r008),
+        ("R0,045, %", q.r0045),
+        ("Блейн расч., см²/г", q.blaine),
+        ("Запас материала, т", Some(q.material_t)),
+        ("Засорение, %", q.clog.map(|v| v * 100.)),
+        ("F80, мкм", Some(q.f80_um)),
+        ("P80, мкм", q.p80_um),
+        ("Wi лаб., кВт·ч/т", q.lab_wi),
+        ("Wi экспл., кВт·ч/т", q.operating_wi),
+        ("Нарастающий износ, т", Some(row.wear_t)),
     ];
     let available = ui.available_width();
-    let columns = ((available + 9.) / 167.).floor().max(1.) as usize;
+    let columns = ((available + 9.) / 188.).floor().max(1.) as usize;
     let card_width = (available - 9. * (columns - 1) as f32) / columns as f32;
     for cards in items.chunks(columns) {
         ui.horizontal(|ui| {
-            for &(name, value, help) in cards {
+            for &(name, value) in cards {
                 ui.allocate_ui_with_layout(
                     egui::vec2(card_width, 62.),
                     egui::Layout::top_down(egui::Align::Min),
@@ -85,8 +53,7 @@ pub fn kpis(ui: &mut Ui, row: &Row, sieves: &[f64]) {
                             .inner_margin(8)
                             .show(ui, |ui| {
                                 ui.set_width((card_width - 18.).max(60.));
-                                ui.label(RichText::new(name).color(COLORS[1]))
-                                    .on_hover_text(help);
+                                crate::help::label(ui, name);
                                 ui.label(RichText::new(num(value, 2)).size(20.).strong());
                             });
                     },
@@ -400,7 +367,7 @@ pub fn table(ui: &mut Ui, id: &str, segments: &[Segment]) {
         "Износ за период, т",
         "Карта",
     ];
-    let sizes = [97., 80., 76., 77., 110., 78., 90., 135., 124., 185.];
+    let sizes = [112., 100., 90., 95., 128., 92., 110., 161., 150., 223.];
     let row_height = 22.;
     egui::ScrollArea::horizontal()
         .id_salt((id, "table"))
@@ -631,13 +598,47 @@ pub fn spatial(ui: &mut Ui, id: &str, points: &[Point], sieves: &[f64], mode: us
         }
         _ => {
             ui.heading("Контроль помола по метражам");
+            let key = ui.make_persistent_id((id, "hidden-sieves"));
+            let mut hidden: Vec<f64> = ui.data(|d| d.get_temp(key).unwrap_or_default());
+            let color = |i: usize| {
+                COLORS.get(i).copied().unwrap_or_else(|| {
+                    Color32::from(egui::ecolor::Hsva::new(
+                        (i as f32 * 0.618).fract(),
+                        0.44,
+                        0.98,
+                        1.,
+                    ))
+                })
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Сита, мм");
+                for (i, &sieve) in sieves.iter().enumerate() {
+                    let mut visible = !hidden.contains(&sieve);
+                    let label = RichText::new(sieve.to_string().replace('.', ",")).color(color(i));
+                    if ui.checkbox(&mut visible, label).changed() {
+                        if visible {
+                            hidden.retain(|v| *v != sieve);
+                        } else {
+                            hidden.push(sieve);
+                        }
+                        ui.data_mut(|d| d.insert_temp(key, hidden.clone()));
+                    }
+                }
+            });
+            if sieves.iter().all(|s| hidden.contains(s)) {
+                ui.label("Выберите хотя бы одно сито для графика.");
+                return;
+            }
             Plot::new((id, "residues"))
                 .height(255.)
-                .legend(Legend::default())
+                .allow_scroll(false)
                 .x_axis_label("Расстояние от входа, м")
                 .y_axis_label("Полный остаток, %")
                 .show(ui, |plot| {
                     for (i, &sieve) in sieves.iter().enumerate() {
+                        if hidden.contains(&sieve) {
+                            continue;
+                        }
                         for chamber in 1..=2 {
                             let samples: Vec<_> = points
                                 .iter()
@@ -650,7 +651,8 @@ pub fn spatial(ui: &mut Ui, id: &str, points: &[Point], sieves: &[f64], mode: us
                             if !samples.is_empty() {
                                 plot.line(
                                     Line::new(format!("R{sieve}, К{chamber}"), samples)
-                                        .color(COLORS[i % COLORS.len()]),
+                                        .color(color(i))
+                                        .width(1.7_f32),
                                 );
                             }
                         }

@@ -156,27 +156,36 @@ fn parse_diagram(book: &str, sheet: &Sheet) -> Result<Option<Diagram>> {
         warnings,
     }))
 }
-pub fn compare(
+pub fn compare_rows(
     quality: &Quality,
     diagram: &Diagram,
+    range: std::ops::Range<usize>,
 ) -> Vec<(u32, usize, f64, f64, f64, Option<f64>)> {
-    diagram
-        .samples
-        .iter()
-        .flat_map(|sample| {
-            let predicted = model::interpolate(&quality.points, sample.chamber, sample.position);
-            sample.residues.iter().map(move |&(s, measured)| {
-                (
-                    sample.number,
-                    sample.chamber,
-                    sample.position,
-                    s,
-                    measured,
-                    predicted.map(|a| model::residue(&a, s)),
-                )
-            })
-        })
-        .collect()
+    let mut rows = Vec::new();
+    let mut offset = 0;
+    for sample in &diagram.samples {
+        if offset >= range.end {
+            break;
+        }
+        let start = range.start.saturating_sub(offset);
+        let end = (range.end - offset).min(sample.residues.len());
+        offset += sample.residues.len();
+        if start >= end {
+            continue;
+        }
+        let predicted = model::interpolate(&quality.points, sample.chamber, sample.position);
+        for &(s, measured) in &sample.residues[start..end] {
+            rows.push((
+                sample.number,
+                sample.chamber,
+                sample.position,
+                s,
+                measured,
+                predicted.map(|a| model::residue(&a, s)),
+            ));
+        }
+    }
+    rows
 }
 pub fn fit(cfg: &Config, diagram: &Diagram, cancel: &AtomicBool) -> Result<Fit> {
     cfg.validate()?;
@@ -187,7 +196,7 @@ pub fn fit(cfg: &Config, diagram: &Diagram, cancel: &AtomicBool) -> Result<Fit> 
         current.selection_rate_h = selection;
         current.fines_attrition_rate_h = fines;
         let predicted = fresh_quality(&current, &cohorts, true)?;
-        let errors: Vec<_> = compare(&predicted, diagram)
+        let errors: Vec<_> = compare_rows(&predicted, diagram, 0..usize::MAX)
             .into_iter()
             .filter_map(|row| row.5.map(|v| (row.4 - v).powi(2)))
             .collect();

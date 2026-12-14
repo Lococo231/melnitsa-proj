@@ -156,95 +156,106 @@ impl App {
         let mut chosen = Vec::new();
         let mut cancel = false;
         let window = egui::Modal::new(egui::Id::new("экспорт разделов")).show(ctx, |ui| {
-            ui.set_width(410.);
+            ui.set_width((ctx.content_rect().width() - 64.).clamp(265., 490.));
             ui.heading("Экспорт данных");
-            ui.horizontal_wrapped(|ui| {
-                for source in [Source::Overview, Source::Forecast, Source::Journal] {
-                    if ui
-                        .selectable_value(&mut dialog.source, source, source.label())
-                        .changed()
+            let top = ui.cursor().top();
+            if let Some(error) = &dialog.error {
+                egui::ScrollArea::vertical()
+                    .id_salt("report-error")
+                    .max_height(72.)
+                    .show(ui, |ui| {
+                        ui.colored_label(egui::Color32::LIGHT_RED, error);
+                    });
+            }
+            let error_height = ui.cursor().top() - top;
+            egui::ScrollArea::vertical()
+                .id_salt("report-sections")
+                .max_height((ctx.content_rect().height() - 148. - error_height).max(95.))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for source in [Source::Overview, Source::Forecast, Source::Journal] {
+                            if ui
+                                .selectable_value(&mut dialog.source, source, source.label())
+                                .changed()
+                            {
+                                dialog.checks.fill(true);
+                            }
+                        }
+                    });
+                    let archive = self.report_archive(dialog.source);
+                    let series = archive.as_ref().map(Archive::segments).unwrap_or_default();
+                    let forecast = self
+                        .active_result
+                        .as_ref()
+                        .map(|(s, _)| s)
+                        .or_else(|| series.last());
+                    if dialog.source == Source::Forecast {
+                        if let Some(segment) = forecast {
+                            let title = if self.active_result.is_some() {
+                                "Прогноз"
+                            } else {
+                                "Последний подтверждённый отрезок"
+                            };
+                            ui.label(format!("{title} · 0–{:.2} ч", segment.hours()));
+                            if let Some(row) = spatial_row(segment, self.spatial_hour) {
+                                ui.label(format!("Пространственный срез на {:.2} ч", row.hour));
+                            }
+                        } else {
+                            ui.label("Рассчитайте отрезок во вкладке симуляции.");
+                        }
+                    } else if dialog.source == Source::Journal
+                        && let Some(s) = series.first()
                     {
-                        dialog.checks.fill(true);
+                        ui.label(format!(
+                            "{} · {} отрезков",
+                            s.config.mills[0].name,
+                            series.len()
+                        ));
                     }
-                }
-            });
-            let archive = self.report_archive(dialog.source);
-            let series = archive.as_ref().map(Archive::segments).unwrap_or_default();
-            let forecast = self
-                .active_result
-                .as_ref()
-                .map(|(s, _)| s)
-                .or_else(|| series.last());
-            if dialog.source == Source::Forecast {
-                if let Some(segment) = forecast {
-                    let title = if self.active_result.is_some() {
-                        "Прогноз"
-                    } else {
-                        "Последний подтверждённый отрезок"
-                    };
-                    ui.label(format!("{title} · 0–{:.2} ч", segment.hours()));
-                    if let Some(row) = spatial_row(segment, self.spatial_hour) {
-                        ui.label(format!("Пространственный срез на {:.2} ч", row.hour));
+                    ui.separator();
+                    for (i, section) in Section::ALL.into_iter().enumerate() {
+                        let enabled = match dialog.source {
+                            Source::Overview => match section {
+                                Section::Samples => self
+                                    .overview
+                                    .as_ref()
+                                    .is_some_and(|r| !r.quality.points.is_empty()),
+                                Section::InitialMedia | Section::Configuration => true,
+                                _ => continue,
+                            },
+                            Source::Forecast => match section {
+                                Section::Recommendations => {
+                                    self.recommendation.is_some() && self.active_result.is_some()
+                                }
+                                Section::Samples => forecast
+                                    .and_then(|s| spatial_row(s, self.spatial_hour))
+                                    .is_some(),
+                                _ => forecast.is_some(),
+                            },
+                            Source::Journal => match section {
+                                Section::Segments | Section::Details | Section::History => {
+                                    !series.is_empty()
+                                }
+                                _ => continue,
+                            },
+                        };
+                        let mut value = dialog.checks[i] && enabled;
+                        if ui
+                            .add_enabled(enabled, egui::Checkbox::new(&mut value, section.label()))
+                            .changed()
+                        {
+                            dialog.checks[i] = value;
+                        }
+                        if enabled && dialog.checks[i] {
+                            chosen.push(section);
+                        }
                     }
-                } else {
-                    ui.label("Рассчитайте отрезок во вкладке симуляции.");
-                }
-            } else if dialog.source == Source::Journal
-                && let Some(s) = series.first()
-            {
-                ui.label(format!(
-                    "{} · {} отрезков",
-                    s.config.mills[0].name,
-                    series.len()
-                ));
-            }
+                });
             ui.separator();
-            for (i, section) in Section::ALL.into_iter().enumerate() {
-                let enabled = match dialog.source {
-                    Source::Overview => match section {
-                        Section::Samples => self
-                            .overview
-                            .as_ref()
-                            .is_some_and(|r| !r.quality.points.is_empty()),
-                        Section::InitialMedia | Section::Configuration => true,
-                        _ => continue,
-                    },
-                    Source::Forecast => match section {
-                        Section::Recommendations => {
-                            self.recommendation.is_some() && self.active_result.is_some()
-                        }
-                        Section::Samples => forecast
-                            .and_then(|s| spatial_row(s, self.spatial_hour))
-                            .is_some(),
-                        _ => forecast.is_some(),
-                    },
-                    Source::Journal => match section {
-                        Section::Segments | Section::Details | Section::History => {
-                            !series.is_empty()
-                        }
-                        _ => continue,
-                    },
-                };
-                let mut value = dialog.checks[i] && enabled;
-                if ui
-                    .add_enabled(enabled, egui::Checkbox::new(&mut value, section.label()))
-                    .changed()
-                {
-                    dialog.checks[i] = value;
-                }
-                if enabled && dialog.checks[i] {
-                    chosen.push(section);
-                }
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut dialog.json, false, "Excel (.xlsx)");
                 ui.selectable_value(&mut dialog.json, true, "JSON (.json)");
-            });
-            if let Some(error) = &dialog.error {
-                ui.colored_label(egui::Color32::LIGHT_RED, error);
-            }
-            ui.horizontal(|ui| {
+                ui.separator();
                 if ui.button("Отмена").clicked() {
                     cancel = true;
                 }

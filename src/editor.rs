@@ -2,6 +2,7 @@ use crate::config::{
     self, BY_MASS, CLASSES, CementEvent, Chamber, Config, Direction, FeedEvent, Material, Media,
     MediaEvent, PROFILES, ParameterEvent, Shape,
 };
+use crate::help;
 use eframe::egui::{ComboBox, DragValue, Grid, ScrollArea, Slider, Ui};
 
 fn decimal(text: &str) -> Option<f64> {
@@ -20,24 +21,7 @@ pub fn number(
     speed: f64,
 ) -> bool {
     ui.horizontal_wrapped(|ui| {
-        let hint = match label {
-            "Диаметр барабана, м" => Some("Размер корпуса барабана. Для объёма и критической скорости используется внутренний диаметр камеры."),
-            "Внутренний диаметр, м" => Some("Рабочий диаметр камеры по футеровке. Объём камеры: V = πD²L/4."),
-            "Обороты, об/мин" => Some("Граничная скорость по модели 42,3/√D камеры. Доля от неё влияет на разрушение и износ."),
-            "Опорный запас материала, т" => Some("Распределяется по зонам пропорционально их объёму. Скорость транспорта равна заданному потоку, делённому на опорный запас зоны."),
-            "Возврат сепаратора, т/т" => Some("Поток через барабан равен свежей подаче, умноженной на (1 + возврат)."),
-            "Удельный расход износа, г/т" => Some("Опорная потеря массы мелющих тел на тонну выпуска. Распределяется по партиям с учётом поверхности, режима и запаса материала."),
-            "Диаметр выбраковки, мм" => Some("При достижении порога изношенная партия удаляется; остаточная масса учитывается отдельно от абразивной."),
-            "Коэффициент Блейна" => Some("Множитель геометрической оценки удельной поверхности. Значение требует лабораторной калибровки."),
-            "Минимальный выпуск, т/ч" => Some("Нижняя цель проверяется во всех контрольных точках, в том числе при смене марки."),
-            "Переход между марками, ч" => Some("Доли марок меняются линейно по часам наработки. При нулевой длительности марка меняется сразу."),
-            _ => None,
-        };
-        let name = if let Some(help) = hint {
-            ui.menu_button(eframe::egui::RichText::new(label).color(eframe::egui::Color32::LIGHT_YELLOW), |ui| {
-                ui.add(eframe::egui::Label::new(help).wrap().selectable(true));
-            }).response
-        } else { ui.label(label) };
+        let name = help::label(ui, label);
         ui.add(
             DragValue::new(value)
                 .speed(speed)
@@ -98,24 +82,23 @@ pub fn profile(ui: &mut Ui, id: impl std::hash::Hash, name: &mut String) -> bool
         .unwrap_or(false)
 }
 
-fn media_cells(ui: &mut Ui, row: &mut Media, chambers: usize, editable_chamber: bool) -> bool {
+fn media_cells(ui: &mut Ui, row: &mut Media, chambers: usize, index: usize) -> bool {
     let mut changed = false;
-    if editable_chamber {
-        changed |= ComboBox::from_id_salt("камера")
-            .selected_text(row.chamber.to_string())
-            .show_ui(ui, |ui| {
-                let mut selected = false;
-                for ch in 1..=chambers {
-                    selected |= ui
-                        .selectable_value(&mut row.chamber, ch, ch.to_string())
-                        .changed();
-                }
-                selected
-            })
-            .inner
-            .unwrap_or(false);
-    }
-    changed |= ComboBox::from_id_salt("тип")
+    changed |= ComboBox::from_id_salt(("камера", index))
+        .width(66.)
+        .selected_text(row.chamber.to_string())
+        .show_ui(ui, |ui| {
+            let mut selected = false;
+            for ch in 1..=chambers {
+                selected |= ui
+                    .selectable_value(&mut row.chamber, ch, ch.to_string())
+                    .changed();
+            }
+            selected
+        })
+        .inner
+        .unwrap_or(false);
+    changed |= ComboBox::from_id_salt(("тип", index))
         .selected_text(row.shape.label())
         .show_ui(ui, |ui| {
             let mut selected = false;
@@ -128,7 +111,7 @@ fn media_cells(ui: &mut Ui, row: &mut Media, chambers: usize, editable_chamber: 
         })
         .inner
         .unwrap_or(false);
-    changed |= ComboBox::from_id_salt("материал")
+    changed |= ComboBox::from_id_salt(("материал", index))
         .selected_text(row.material.label())
         .show_ui(ui, |ui| {
             let mut selected = false;
@@ -154,20 +137,22 @@ pub struct ChamberDraft {
     manual: Vec<config::Reload>,
     events: Vec<MediaEvent>,
 }
-pub fn inputs(ui: &mut Ui, cfg: &mut Config, inactive: &mut Option<ChamberDraft>) -> bool {
+fn geometry(ui: &mut Ui, cfg: &mut Config, inactive: &mut Option<ChamberDraft>) -> bool {
     let mut changed = false;
-    ui.heading("Геометрия мельницы");
+    help::heading(ui, "Геометрия мельницы");
     let mill = &mut cfg.mills[0];
     changed |= ui
         .horizontal(|ui| {
-            ui.label("Название");
-            ui.text_edit_singleline(&mut mill.name).changed()
+            let name = help::label(ui, "Название");
+            ui.text_edit_singleline(&mut mill.name)
+                .labelled_by(name.id)
+                .changed()
         })
         .inner;
     let initial_count = mill.chambers.len();
     let mut count = initial_count;
     ui.horizontal(|ui| {
-        ui.label("Количество камер");
+        help::label(ui, "Количество камер");
         ui.selectable_value(&mut count, 1, "Одна");
         ui.selectable_value(&mut count, 2, "Две");
     });
@@ -247,7 +232,7 @@ pub fn inputs(ui: &mut Ui, cfg: &mut Config, inactive: &mut Option<ChamberDraft>
     );
     for (i, ch) in mill.chambers.iter_mut().enumerate() {
         ui.group(|ui| {
-            ui.strong(format!("Камера {}", i + 1));
+            help::heading(ui, &format!("Камера {}", i + 1));
             changed |= number(ui, "Длина, м", &mut ch.length_m, 0.001..=50., 0.01);
             let mut diameter = ch.diameter_m.unwrap_or(mill.diameter_m);
             if number(
@@ -284,8 +269,13 @@ pub fn inputs(ui: &mut Ui, cfg: &mut Config, inactive: &mut Option<ChamberDraft>
         }
     }
     changed |= number(ui, "Длина барабана, м", &mut mill.length_m, 1. ..=50., 0.05);
-    ui.separator();
-    ui.heading("Подача и клинкер");
+    changed
+}
+
+fn feed(ui: &mut Ui, cfg: &mut Config) -> bool {
+    let mut changed = false;
+    help::heading(ui, "Подача и клинкер");
+    help::label(ui, "Способ задания подачи");
     ComboBox::from_id_salt("способ подачи")
         .selected_text(&cfg.throughput_mode)
         .show_ui(ui, |ui| {
@@ -348,12 +338,16 @@ pub fn inputs(ui: &mut Ui, cfg: &mut Config, inactive: &mut Option<ChamberDraft>
         0.01..=100.,
         0.01,
     );
-    ui.collapsing("Грансостав питания", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (name, value) in CLASSES.iter().zip(&mut cfg.feed_fraction) {
-                ui.push_id(name, |ui| {
-                    changed |= number(ui, &format!("{name} мм, %"), value, 0. ..=100., 0.1)
-                });
+    help::fold(ui, "Грансостав питания", |ui| {
+        ui.columns(2, |cols| {
+            for (i, (name, value)) in CLASSES.iter().zip(&mut cfg.feed_fraction).enumerate() {
+                changed |= number(
+                    &mut cols[i / 5],
+                    &format!("{name} мм, %"),
+                    value,
+                    0. ..=100.,
+                    0.1,
+                );
             }
         });
         ui.label(format!(
@@ -361,7 +355,24 @@ pub fn inputs(ui: &mut Ui, cfg: &mut Config, inactive: &mut Option<ChamberDraft>
             cfg.feed_fraction.iter().sum::<f64>()
         ));
     });
-    ui.heading("Начальная загрузка");
+    changed
+}
+
+pub fn inputs(ui: &mut Ui, cfg: &mut Config, inactive: &mut Option<ChamberDraft>) -> bool {
+    let mut changed = false;
+    if ui.available_width() >= 850. {
+        ui.columns(2, |cols| {
+            changed |= geometry(&mut cols[0], cfg, inactive);
+            changed |= feed(&mut cols[1], cfg);
+        });
+    } else {
+        changed |= geometry(ui, cfg, inactive);
+        ui.separator();
+        changed |= feed(ui, cfg);
+    }
+    let count = cfg.mills[0].chambers.len();
+    ui.separator();
+    help::heading(ui, "Начальная загрузка");
     let mut delete = None;
     ScrollArea::horizontal().id_salt("партии").show(ui, |ui| {
         Grid::new("начальная загрузка")
@@ -376,17 +387,15 @@ pub fn inputs(ui: &mut Ui, cfg: &mut Config, inactive: &mut Option<ChamberDraft>
                     "Масса, т",
                     "",
                 ] {
-                    ui.strong(text);
+                    help::label(ui, text);
                 }
                 ui.end_row();
                 for (i, row) in cfg.media.iter_mut().enumerate() {
-                    ui.push_id(i, |ui| {
-                        changed |= media_cells(ui, row, count, true);
-                        changed |= number_cell(ui, &mut row.initial_t, 0. ..=100_000., 0.05);
-                        if ui.button("Удалить").clicked() {
-                            delete = Some(i);
-                        }
-                    });
+                    changed |= media_cells(ui, row, count, i);
+                    changed |= number_cell(ui, &mut row.initial_t, 0. ..=100_000., 0.05);
+                    if ui.button("Удалить").clicked() {
+                        delete = Some(i);
+                    }
                     ui.end_row();
                 }
             });
@@ -399,7 +408,8 @@ pub fn inputs(ui: &mut Ui, cfg: &mut Config, inactive: &mut Option<ChamberDraft>
         cfg.media.push(Media::new(1, 50., 1., Shape::Ball));
         changed = true;
     }
-    ui.collapsing("Коэффициенты модели", |ui| {
+    ui.separator();
+    help::fold(ui, "Коэффициенты модели", |ui| {
         for (label, v, lo, hi, speed) in [
             (
                 "Удельный расход износа, г/т",
@@ -497,11 +507,12 @@ pub fn inputs(ui: &mut Ui, cfg: &mut Config, inactive: &mut Option<ChamberDraft>
 
 pub fn period(ui: &mut Ui, cfg: &mut Config, continuing: &mut bool, available: bool) -> bool {
     let mut changed = false;
-    ui.heading("Вводные данные");
+    help::heading(ui, "Вводные данные");
     ui.horizontal(|ui| {
-        ui.label("Дни работы");
+        let name = help::label(ui, "Дни работы");
         changed |= ui
             .add(DragValue::new(&mut cfg.simulation_days).range(1..=365))
+            .labelled_by(name.id)
             .changed();
     });
     changed |= number(
@@ -514,7 +525,7 @@ pub fn period(ui: &mut Ui, cfg: &mut Config, continuing: &mut bool, available: b
     ui.label(format!("Горизонт {:.2} ч", cfg.end()));
     changed |= number(ui, "Шаг по времени, ч", &mut cfg.step_h, 0.01..=1000., 0.05);
     ui.horizontal_wrapped(|ui| {
-        ui.label("Технологическая карта");
+        help::label(ui, "Технологическая карта");
         changed |= profile(ui, "профиль", &mut cfg.cement_profile);
     });
     changed |= number(
@@ -526,9 +537,7 @@ pub fn period(ui: &mut Ui, cfg: &mut Config, continuing: &mut bool, available: b
     );
     let mut target = cfg.target_product_tph.unwrap_or_else(|| cfg.requested());
     let mut custom = cfg.target_product_tph.is_some();
-    changed |= ui
-        .checkbox(&mut custom, "Задать минимальный выпуск")
-        .changed();
+    changed |= help::checkbox(ui, &mut custom, "Задать минимальный выпуск", true);
     if custom {
         changed |= number(
             ui,
@@ -539,12 +548,7 @@ pub fn period(ui: &mut Ui, cfg: &mut Config, continuing: &mut bool, available: b
         );
     }
     cfg.target_product_tph = custom.then_some(target);
-    changed |= ui
-        .add_enabled(
-            available,
-            eframe::egui::Checkbox::new(continuing, "Продолжить последнюю серию"),
-        )
-        .changed();
+    changed |= help::checkbox(ui, continuing, "Продолжить последнюю серию", available);
     changed
 }
 
@@ -552,9 +556,9 @@ pub fn plan(ui: &mut Ui, cfg: &mut Config) -> bool {
     let mut changed = false;
     let end = cfg.end();
     let chambers = cfg.mills[0].chambers.len();
-    ui.heading("План изменений");
+    help::heading(ui, "План изменений");
     if !cfg.manual_reloads.is_empty() {
-        ui.collapsing("Догрузки из пресета", |ui| {
+        help::fold(ui, "Догрузки из пресета", |ui| {
             let mut remove = None;
             for (i, r) in cfg.manual_reloads.iter_mut().enumerate() {
                 ui.push_id(("догрузка", i), |ui| {
@@ -574,7 +578,7 @@ pub fn plan(ui: &mut Ui, cfg: &mut Config) -> bool {
         });
     }
     ui.group(|ui| {
-        ui.strong("Подача");
+        help::label(ui, "Подача");
         let mut remove = None;
         for (i, event) in cfg.throughput_schedule.iter_mut().enumerate() {
             ui.push_id(("подача", i), |ui| {
@@ -602,7 +606,7 @@ pub fn plan(ui: &mut Ui, cfg: &mut Config) -> bool {
         }
     });
     ui.group(|ui| {
-        ui.strong("Марка цемента");
+        help::label(ui, "Марка цемента");
         let mut remove = None;
         for (i, event) in cfg.cement_events.iter_mut().enumerate() {
             ui.push_id(("марка", i), |ui| {
@@ -629,7 +633,7 @@ pub fn plan(ui: &mut Ui, cfg: &mut Config) -> bool {
         }
     });
     ui.group(|ui| {
-        ui.strong("Уставки режима");
+        help::label(ui, "Уставки режима");
         let mut remove = None;
         for (i, event) in cfg.parameter_events.iter_mut().enumerate() {
             ui.push_id(("уставка", i), |ui| {
@@ -650,6 +654,7 @@ pub fn plan(ui: &mut Ui, cfg: &mut Config) -> bool {
                             }
                         });
                     changed |= number_cell(ui, &mut event.value, rule.2..=rule.3, 0.1);
+                    help::hint(ui, rule.1);
                     if ui.button("Удалить").clicked() {
                         remove = Some(i);
                     }
@@ -670,7 +675,7 @@ pub fn plan(ui: &mut Ui, cfg: &mut Config) -> bool {
         }
     });
     ui.group(|ui| {
-        ui.strong("Догрузка и выгрузка");
+        help::label(ui, "Догрузка и выгрузка");
         let mut remove = None;
         for (i, event) in cfg.media_events.iter_mut().enumerate() {
             ui.push_id(("операция", i), |ui| {
@@ -689,10 +694,10 @@ pub fn plan(ui: &mut Ui, cfg: &mut Config) -> bool {
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
-                        changed |= media_cells(ui, &mut event.target, chambers, true);
-                        ui.label("мм и L/D");
+                        changed |= media_cells(ui, &mut event.target, chambers, i);
+                        help::label(ui, "мм и L/D");
                         let mut by_pieces = event.pieces.is_some();
-                        changed |= ui.checkbox(&mut by_pieces, "В штуках").changed();
+                        changed |= help::checkbox(ui, &mut by_pieces, "В штуках", true);
                         if by_pieces {
                             let n = event.pieces.get_or_insert(1);
                             changed |= ui

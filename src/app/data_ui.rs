@@ -205,19 +205,25 @@ impl App {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label("Подключение");
+                let label = ui.label("Подключение");
                 let dsn = ui.add(
                     egui::TextEdit::singleline(&mut self.db.connection.dsn)
-                        .desired_width(385.)
+                        .desired_width((ui.available_width() - 230.).clamp(130., 385.))
                         .password(true),
                 );
-                ui.label("Пароль");
-                let password = ui.add(
-                    egui::TextEdit::singleline(&mut self.db.connection.password)
-                        .desired_width(115.)
-                        .password(true),
-                );
-                let changed = dsn.changed() || password.changed();
+                let password_changed = ui
+                    .horizontal(|ui| {
+                        let label = ui.label("Пароль");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.db.connection.password)
+                                .desired_width(115.)
+                                .password(true),
+                        )
+                        .labelled_by(label.id)
+                        .changed()
+                    })
+                    .inner;
+                let changed = dsn.labelled_by(label.id).changed() || password_changed;
                 if changed {
                     self.db.catalog.clear();
                     self.db.selected = None;
@@ -346,7 +352,13 @@ impl App {
             ui.group(|ui| {
                 ui.strong(format!("Измеренный проход через 0,63 мм: {pass:.3}%"));
                 for (i, value) in self.db.fine.iter_mut().enumerate() {
-                    editor::number(ui, config::CLASSES[i + 7], value, 0. ..=100., 0.1);
+                    editor::number(
+                        ui,
+                        &format!("{} мм, %", config::CLASSES[i + 7]),
+                        value,
+                        0. ..=100.,
+                        0.1,
+                    );
                 }
                 if ui
                     .add_enabled(
@@ -564,97 +576,141 @@ impl App {
         let ready = self.data_job.is_none();
         let mut changed = false;
         ui.heading("Измерения и оценка модели");
-        ui.collapsing(
-            "Сравнение заводских диаграмм",
-            |ui| {
-                if ui
-                    .add_enabled(ready, egui::Button::new("Открыть диаграммы XLSX / ZIP…"))
-                    .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Диаграммы", &["xlsx", "xls", "zip"])
-                        .pick_file()
-                {
-                    self.start_data(&ctx, "Импорт диаграмм", move |_| {
-                        Ok(DataResult::Diagrams(analysis::diagrams(&path)?))
-                    });
-                }
-                let Some(selected) = self.tools.diagrams.get(self.tools.diagram) else {
-                    return;
-                };
-                let mut index = self.tools.diagram;
-                ui.add_enabled_ui(ready, |ui| {
-                    egui::ComboBox::from_id_salt("диаграммы")
-                        .selected_text(&selected.title)
-                        .show_ui(ui, |ui| {
-                            for (i, d) in self.tools.diagrams.iter().enumerate() {
-                                ui.selectable_value(&mut index, i, &d.title);
-                            }
-                        })
+        ui.separator();
+        crate::help::heading(ui, "Сравнение заводских диаграмм");
+        ui.vertical(|ui| {
+            if ui
+                .add_enabled(
+                    ready,
+                    egui::Button::new("Открыть диаграммы XLS, XLSX или ZIP…"),
+                )
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Диаграммы", &["xlsx", "xls", "zip"])
+                    .pick_file()
+            {
+                self.start_data(&ctx, "Импорт диаграмм", move |_| {
+                    Ok(DataResult::Diagrams(analysis::diagrams(&path)?))
                 });
-                if self.tools.diagram != index {
-                    self.tools.diagram = index;
-                    self.tools.fit = None;
-                }
-                let diagram = &self.tools.diagrams[self.tools.diagram];
-                for text in &diagram.warnings {
-                    ui.colored_label(egui::Color32::LIGHT_YELLOW, text);
-                }
-                if let Some(current) = &self.overview {
-                    let rows = analysis::compare(&current.quality, diagram);
-                    ScrollArea::vertical()
-                        .id_salt("comparison")
-                        .max_height(250.)
-                        .show(ui, |ui| {
-                            egui::Grid::new("measures").striped(true).show(ui, |ui| {
-                                for t in [
-                                    "Проба",
-                                    "Камера",
-                                    "Метраж, м",
-                                    "Сито, мм",
-                                    "Измерено, %",
-                                    "Модель, %",
-                                ] {
-                                    ui.strong(t);
-                                }
-                                ui.end_row();
-                                for (n, ch, pos, s, measured, model) in rows {
-                                    ui.label(n.to_string());
-                                    ui.label(ch.to_string());
-                                    ui.label(format!("{pos:.3}"));
-                                    ui.label(s.to_string());
-                                    ui.label(format!("{measured:.3}"));
-                                    ui.label(charts::num(model, 3));
-                                    ui.end_row();
+            }
+            let Some(selected) = self.tools.diagrams.get(self.tools.diagram) else {
+                return;
+            };
+            let mut index = self.tools.diagram;
+            ui.add_enabled_ui(ready, |ui| {
+                egui::ComboBox::from_id_salt("диаграммы")
+                    .width(ui.available_width().min(630.) - 8.)
+                    .truncate()
+                    .selected_text(&selected.title)
+                    .show_ui(ui, |ui| {
+                        for (i, d) in self.tools.diagrams.iter().enumerate() {
+                            ui.selectable_value(&mut index, i, &d.title);
+                        }
+                    })
+            });
+            if self.tools.diagram != index {
+                self.tools.diagram = index;
+                self.tools.fit = None;
+            }
+            let diagram = &self.tools.diagrams[self.tools.diagram];
+            let line_height = ui.spacing().interact_size.y;
+            if !diagram.warnings.is_empty() {
+                ScrollArea::vertical()
+                    .id_salt(("warnings", index))
+                    .max_height(105.)
+                    .show_rows(ui, line_height, diagram.warnings.len(), |ui, range| {
+                        for warning in &diagram.warnings[range] {
+                            ui.add_sized(
+                                [ui.available_width(), line_height],
+                                egui::Label::new(
+                                    RichText::new(warning).color(egui::Color32::LIGHT_YELLOW),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(warning);
+                        }
+                    });
+            }
+            if let Some(current) = &self.overview {
+                let count = diagram.samples.iter().map(|s| s.residues.len()).sum();
+                let widths = [72., 72., 96., 88., 113., 101.];
+                ScrollArea::horizontal()
+                    .id_salt("comparison-columns")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (title, width) in [
+                                "Проба",
+                                "Камера",
+                                "Метраж, м",
+                                "Сито, мм",
+                                "Измерено, %",
+                                "Модель, %",
+                            ]
+                            .into_iter()
+                            .zip(widths)
+                            {
+                                ui.add_sized(
+                                    [width, line_height],
+                                    egui::Label::new(RichText::new(title).strong()),
+                                );
+                            }
+                        });
+                        ScrollArea::vertical()
+                            .id_salt(("comparison", index))
+                            .max_height(220.)
+                            .show_rows(ui, line_height, count, |ui, range| {
+                                for (n, ch, pos, s, measured, model) in
+                                    analysis::compare_rows(&current.quality, diagram, range)
+                                {
+                                    ui.horizontal(|ui| {
+                                        for (value, width) in [
+                                            n.to_string(),
+                                            ch.to_string(),
+                                            format!("{pos:.3}"),
+                                            s.to_string(),
+                                            format!("{measured:.3}"),
+                                            charts::num(model, 3),
+                                        ]
+                                        .into_iter()
+                                        .zip(widths)
+                                        {
+                                            ui.add_sized(
+                                                [width, line_height],
+                                                egui::Label::new(value).truncate(),
+                                            );
+                                        }
+                                    });
                                 }
                             });
-                        });
-                }
-                if ui
-                    .add_enabled(ready, egui::Button::new("Оценить коэффициенты измельчения"))
-                    .clicked()
-                {
-                    let (cfg, diagram) = (self.cfg.clone(), diagram.clone());
-                    self.start_data(&ctx, "Калибровка", move |cancel| {
-                        Ok(DataResult::Fit(analysis::fit(&cfg, &diagram, cancel)?))
                     });
+            }
+            if ui
+                .add_enabled(ready, egui::Button::new("Оценить коэффициенты измельчения"))
+                .clicked()
+            {
+                let (cfg, diagram) = (self.cfg.clone(), diagram.clone());
+                self.start_data(&ctx, "Калибровка", move |cancel| {
+                    Ok(DataResult::Fit(analysis::fit(&cfg, &diagram, cancel)?))
+                });
+            }
+            if let Some(fit) = &self.tools.fit {
+                ui.label(format!(
+                    "RMSE {:.3} → {:.3} п.п. · разрушение {:.3} 1/ч · истирание {:.3} 1/ч",
+                    fit.before, fit.after, fit.selection, fit.fines
+                ));
+                if ui.button("Установить оценённые коэффициенты").clicked()
+                {
+                    self.cfg.selection_rate_h = fit.selection;
+                    self.cfg.fines_attrition_rate_h = fit.fines;
+                    changed = true;
                 }
-                if let Some(fit) = &self.tools.fit {
-                    ui.label(format!(
-                        "RMSE {:.3} → {:.3} п.п. · разрушение {:.3} 1/ч · истирание {:.3} 1/ч",
-                        fit.before, fit.after, fit.selection, fit.fines
-                    ));
-                    if ui.button("Установить оценённые коэффициенты").clicked()
-                    {
-                        self.cfg.selection_rate_h = fit.selection;
-                        self.cfg.fines_attrition_rate_h = fit.fines;
-                        changed = true;
-                    }
-                }
-            },
-        );
-        ui.collapsing("Обратная оценка загрузки", |ui| {
-            ui.label("В каждой строке введите размер сита и полный остаток через «;». Например, 0,08;15.");
-            if ui.add_enabled(ready, egui::TextEdit::multiline(&mut self.tools.measured).desired_rows(3)).changed() {
+            }
+        });
+        ui.separator();
+        crate::help::heading(ui, "Обратная оценка загрузки");
+        ui.vertical(|ui| {
+            ui.label("Введите данные хотя бы для двух сит. В каждой строке разделите размер сита (мм) и полный остаток (%) точкой с запятой.");
+            if ui.add_enabled(ready, egui::TextEdit::multiline(&mut self.tools.measured).hint_text("0,08;15\n0,045;35").desired_rows(3).desired_width(380.)).changed() {
                     self.tools.variants.clear();
                 }
             if ui.add_enabled(ready, egui::Button::new("Оценить варианты загрузки")).clicked() {
@@ -675,64 +731,65 @@ impl App {
                 });
             }
         });
-        ui.collapsing(
-            "Наблюдаемый расход мелющих тел",
-            |ui| {
+        ui.separator();
+        crate::help::heading(ui, "Наблюдаемый расход мелющих тел");
+        ui.vertical(|ui| {
+            if ui
+                .add_enabled(ready, egui::Button::new("Открыть производственный CSV…"))
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("CSV", &["csv"])
+                    .pick_file()
+            {
+                self.start_data(&ctx, "Чтение журнала CSV", move |_| {
+                    let (rows, gmcr) = analysis::history_csv(&path)?;
+                    Ok(DataResult::History(
+                        rows,
+                        gmcr,
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                    ))
+                });
+            }
+            if let Some(gmcr) = self.tools.gmcr {
+                ui.label(format!(
+                    "Расход {:.3} г/т · {} периодов",
+                    gmcr,
+                    self.tools.history.len()
+                ));
                 if ui
-                    .add_enabled(ready, egui::Button::new("Открыть производственный CSV…"))
+                    .add_enabled(gmcr >= 0., egui::Button::new("Установить расход"))
                     .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("CSV", &["csv"])
-                        .pick_file()
                 {
-                    self.start_data(&ctx, "Чтение журнала CSV", move |_| {
-                        let (rows, gmcr) = analysis::history_csv(&path)?;
-                        Ok(DataResult::History(
-                            rows,
-                            gmcr,
-                            path.file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned(),
+                    self.cfg.wear_g_t = gmcr;
+                    changed = true;
+                }
+                if ui
+                    .add_enabled(ready, egui::Button::new("Сохранить журнал в PostgreSQL"))
+                    .clicked()
+                {
+                    let (mill, source, records, conn) = (
+                        self.cfg.mills[0].name.clone(),
+                        self.tools.history_source.clone(),
+                        self.tools.history.clone(),
+                        self.db.connection.clone(),
+                    );
+                    self.start_data(&ctx, "Сохранение CSV", move |_| {
+                        let mut db = conn.open()?;
+                        database::init(&mut db)?;
+                        database::save_history(&mut db, &mill, &source, &records)?;
+                        Ok(DataResult::Status(
+                            "Производственный журнал сохранён".into(),
                         ))
                     });
                 }
-                if let Some(gmcr) = self.tools.gmcr {
-                    ui.label(format!(
-                        "Расход {:.3} г/т · {} периодов",
-                        gmcr,
-                        self.tools.history.len()
-                    ));
-                    if ui
-                        .add_enabled(gmcr >= 0., egui::Button::new("Установить расход"))
-                        .clicked()
-                    {
-                        self.cfg.wear_g_t = gmcr;
-                        changed = true;
-                    }
-                    if ui
-                        .add_enabled(ready, egui::Button::new("Сохранить журнал в PostgreSQL"))
-                        .clicked()
-                    {
-                        let (mill, source, records, conn) = (
-                            self.cfg.mills[0].name.clone(),
-                            self.tools.history_source.clone(),
-                            self.tools.history.clone(),
-                            self.db.connection.clone(),
-                        );
-                        self.start_data(&ctx, "Сохранение CSV", move |_| {
-                            let mut db = conn.open()?;
-                            database::init(&mut db)?;
-                            database::save_history(&mut db, &mill, &source, &records)?;
-                            Ok(DataResult::Status(
-                                "Производственный журнал сохранён".into(),
-                            ))
-                        });
-                    }
-                }
-            },
-        );
-        ui.collapsing("Лабораторный индекс Бонда", |ui| {
+            }
+        });
+        ui.separator();
+        crate::help::heading(ui, "Лабораторный индекс Бонда");
+        ui.vertical(|ui| {
             if let Some(test) = &mut self.cfg.bond_test {
                 changed |= editor::number(
                     ui,
@@ -764,7 +821,7 @@ impl App {
                 }
             } else {
                 let mut set = self.cfg.work_index_kwh_t.is_some();
-                changed |= ui.checkbox(&mut set, "Ввести измеренный Wi").changed();
+                changed |= crate::help::checkbox(ui, &mut set, "Ввести измеренный Wi", true);
                 if set {
                     changed |= editor::number(
                         ui,

@@ -22,7 +22,6 @@ enum Page {
     Simulation,
     Journal,
     Settings,
-    Animation,
     Database,
     Tools,
     Help,
@@ -117,6 +116,7 @@ pub struct App {
     animation_input: Option<Arc<crate::cuts::Input>>,
     animation_cross: bool,
     animation_running: bool,
+    show_cuts: bool,
     formula_page: usize,
     other_chamber: Option<editor::ChamberDraft>,
     db: DbPanel,
@@ -132,12 +132,28 @@ impl App {
         visuals.window_fill = egui::Color32::from_rgb(25, 36, 48);
         visuals.selection.bg_fill = egui::Color32::from_rgb(34, 91, 94);
         visuals.hyperlink_color = charts::ACCENT;
+        visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_rgb(209, 220, 232);
+        visuals.widgets.noninteractive.bg_stroke.color = egui::Color32::from_rgb(65, 85, 106);
+        visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(223, 233, 244);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(43, 62, 82);
+        visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(43, 62, 82);
+        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(50, 84, 106);
+        visuals.extreme_bg_color = egui::Color32::from_rgb(12, 19, 29);
         ctx.egui_ctx.set_visuals(visuals);
         ctx.egui_ctx.enable_accesskit();
         ctx.egui_ctx.style_mut(|style| {
             style.spacing.item_spacing = egui::vec2(9., 7.);
             style.spacing.button_padding = egui::vec2(10., 5.);
-            style.spacing.interact_size.y = 25.;
+            style.spacing.interact_size.y = 29.;
+            style.spacing.slider_width = 205.;
+            style.spacing.window_margin = egui::Margin::symmetric(16, 12);
+            for (name, font) in &mut style.text_styles {
+                font.size = match name {
+                    egui::TextStyle::Heading => 21.,
+                    egui::TextStyle::Small => 13.,
+                    _ => 15.,
+                };
+            }
         });
         let journal_path = files::Journal::path();
         let lock = journal_path
@@ -200,6 +216,7 @@ impl App {
             animation_input: None,
             animation_cross: false,
             animation_running: true,
+            show_cuts: false,
             formula_page: 0,
             other_chamber: None,
             db: DbPanel::default(),
@@ -509,7 +526,7 @@ impl App {
 
     fn navigate(&mut self, page: Page) {
         if self.page != page {
-            if page != Page::Animation
+            if page != Page::Help
                 && let Some(animation) = &mut self.animation
             {
                 animation.pause();
@@ -523,8 +540,7 @@ impl App {
 
     fn cut_panel(&mut self, ui: &mut Ui) {
         use crate::cuts::{Animation, View};
-        ui.heading("Разрезы мельницы");
-        ui.label("Демонстрация движения с увеличенными телами и частицами");
+
         let chambers = self.cfg.mills[0].chambers.len();
         self.animation_chamber = self.animation_chamber.clamp(1, chambers);
         ui.horizontal_wrapped(|ui| {
@@ -535,8 +551,19 @@ impl App {
                     ui.selectable_value(&mut self.animation_chamber, i, format!("Камера {i}"));
                 }
             }
-            ui.checkbox(&mut self.animation_running, "Анимация");
+            ui.separator();
+            if ui
+                .button(if self.animation_running {
+                    "Пауза"
+                } else {
+                    "Продолжить"
+                })
+                .clicked()
+            {
+                self.animation_running = !self.animation_running;
+            }
         });
+        ui.label("Движение показано схематично. Тела и частицы увеличены.");
         if self.animation.is_none() {
             match Animation::new(ui.ctx().clone()) {
                 Ok(animation) => self.animation = Some(animation),
@@ -557,7 +584,11 @@ impl App {
                 animation.show(ui);
             } else {
                 animation.pause();
-                ui.label("Текущий разрез появится после расчёта.");
+                if self.calc.is_some() || self.overview_pending.is_some() {
+                    ui.label("Подготовка текущего среза…");
+                } else {
+                    ui.label("Разрез недоступен. Проверьте геометрию и параметры текущего среза.");
+                }
             }
         }
     }
@@ -596,6 +627,7 @@ impl App {
                         });
                     }
                 }
+                ui.separator();
                 if ui.button("Импорт грансостава клинкера CSV…").clicked()
                 {
                     ui.close();
@@ -625,6 +657,7 @@ impl App {
                         );
                     }
                 }
+                ui.separator();
                 if ui.button("Экспорт выбранных данных…").clicked() {
                     ui.close();
                     self.report = Some(report_ui::Dialog::open(self.page));
@@ -676,6 +709,7 @@ impl App {
                         });
                     }
                 }
+                ui.separator();
                 if ui.button("Добавить архив журнала JSON…").clicked() {
                     ui.close();
                     if let Some(path) = rfd::FileDialog::new()
@@ -1016,17 +1050,20 @@ impl eframe::App for App {
                 );
                 ui.separator();
                 self.file_menu(ui);
-                ui.label(&self.cfg.mills[0].name);
+                if ui
+                    .selectable_label(self.page == Page::Database, "База данных")
+                    .clicked()
+                {
+                    self.navigate(Page::Database);
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 for (page, label) in [
                     (Page::Overview, "Обзор"),
+                    (Page::Settings, "Настройки"),
                     (Page::Simulation, "Симуляция работы"),
                     (Page::Journal, "Журнал"),
-                    (Page::Settings, "Настройки"),
-                    (Page::Animation, "Разрезы"),
-                    (Page::Database, "База данных"),
-                    (Page::Tools, "Инструменты"),
+                    (Page::Tools, "Измерения"),
                     (Page::Help, "Справка"),
                 ] {
                     if ui.selectable_label(page == self.page, label).clicked() {
@@ -1055,6 +1092,8 @@ impl eframe::App for App {
                 } else if let Some((_, _, title)) = &self.calc {
                     ui.spinner();
                     ui.label(*title);
+                } else if self.status.is_empty() {
+                    ui.label("Нажмите на жёлтую подпись, чтобы открыть пояснение и формулы.");
                 } else {
                     ui.label(&self.status);
                 }
@@ -1063,95 +1102,81 @@ impl eframe::App for App {
         let saving = self.data_job.as_ref().is_some_and(|(_, _, title)| {
             matches!(*title, "Запись отрезка" | "Подготовка архивной серии")
         });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_enabled_ui(!saving, |ui| match self.page {
-                Page::Simulation => self.simulation(ui),
-                Page::Journal => self.journal(ui),
-                _ => {
-                    ScrollArea::vertical()
-                        .id_salt(self.page as usize)
-                        .show(ui, |ui| match self.page {
-                            Page::Overview => {
-                                if let Some(row) = &self.overview {
-                                    charts::kpis(ui, row, &self.cfg.sieves_mm);
-                                    ui.collapsing(
-                                        "Массовые доли по метражам",
-                                        |ui| {
-                                            let mut mode = self.space_mode.clamp(1, 2);
-                                            if ui
-                                                .radio_value(&mut mode, 1, "Тепловая карта")
-                                                .changed()
-                                            {
-                                                self.space_mode = mode;
-                                            }
-                                            if ui.radio_value(&mut mode, 2, "Таблица").changed()
-                                            {
-                                                self.space_mode = mode;
-                                            }
-                                            charts::spatial(
-                                                ui,
-                                                "overview-psd",
-                                                &row.quality.points,
-                                                &self.cfg.sieves_mm,
-                                                mode,
-                                            );
-                                        },
-                                    );
-                                } else {
-                                    ui.heading("На данный момент");
-                                    ui.label(
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(18, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(!saving, |ui| match self.page {
+                    Page::Simulation => self.simulation(ui),
+                    Page::Journal => self.journal(ui),
+                    Page::Help => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut self.show_cuts, false, "Формулы модели");
+                            ui.selectable_value(&mut self.show_cuts, true, "Разрезы мельницы");
+                        });
+                        ui.separator();
+                        if self.show_cuts {
+                            self.cut_panel(ui);
+                        } else {
+                            if let Some(animation) = &mut self.animation {
+                                animation.pause();
+                            }
+                            crate::help::reference(ui, &mut self.formula_page);
+                        }
+                    }
+                    _ => {
+                        ScrollArea::vertical().id_salt(self.page as usize).show(
+                            ui,
+                            |ui| match self.page {
+                                Page::Overview => {
+                                    if let Some(row) = &self.overview {
+                                        charts::kpis(ui, row, &self.cfg.sieves_mm);
+                                        ui.collapsing(
+                                            "Массовые доли по метражам",
+                                            |ui| {
+                                                let mut mode = self.space_mode.clamp(1, 2);
+                                                if ui
+                                                    .radio_value(&mut mode, 1, "Тепловая карта")
+                                                    .changed()
+                                                {
+                                                    self.space_mode = mode;
+                                                }
+                                                if ui.radio_value(&mut mode, 2, "Таблица").changed()
+                                                {
+                                                    self.space_mode = mode;
+                                                }
+                                                charts::spatial(
+                                                    ui,
+                                                    "overview-psd",
+                                                    &row.quality.points,
+                                                    &self.cfg.sieves_mm,
+                                                    mode,
+                                                );
+                                            },
+                                        );
+                                    } else {
+                                        ui.heading("На данный момент");
+                                        ui.label(
                                         "Текущий срез появится после расчёта входных параметров.",
                                     );
+                                    }
                                 }
-                            }
-                            Page::Settings => {
-                                if editor::inputs(ui, &mut self.cfg, &mut self.other_chamber) {
-                                    self.invalidate();
+                                Page::Settings => {
+                                    if editor::inputs(ui, &mut self.cfg, &mut self.other_chamber) {
+                                        self.invalidate();
+                                    }
                                 }
-                            }
-                            Page::Animation => self.cut_panel(ui),
-                            Page::Database => self.database_panel(ui),
-                            Page::Tools => self.tools_panel(ui),
-                            Page::Help => {
-                                ui.heading("Математическая модель");
-                                let document = include_str!("../doc/mathematical_model.md");
-                                let parts: Vec<_> = document.split("\n## ").collect();
-                                let selected = self.formula_page.min(parts.len().saturating_sub(1));
-                                egui::ComboBox::from_id_salt("formula-list")
-                                    .selected_text(
-                                        parts[selected]
-                                            .lines()
-                                            .next()
-                                            .unwrap_or("")
-                                            .trim_start_matches("# "),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        for (i, section) in parts.iter().enumerate() {
-                                            let title = section
-                                                .lines()
-                                                .next()
-                                                .unwrap_or("")
-                                                .trim_start_matches("# ");
-                                            ui.selectable_value(&mut self.formula_page, i, title);
-                                        }
-                                    });
-                                ui.add(
-                                    egui::Label::new(
-                                        parts[selected]
-                                            .lines()
-                                            .skip(1)
-                                            .collect::<Vec<_>>()
-                                            .join("\n"),
-                                    )
-                                    .selectable(true)
-                                    .wrap(),
-                                );
-                            }
-                            _ => {}
-                        });
-                }
+                                Page::Database => self.database_panel(ui),
+                                Page::Tools => self.tools_panel(ui),
+                                _ => {}
+                            },
+                        );
+                    }
+                });
             });
-        });
         self.report_dialog(ctx);
+        crate::help::dialog(ctx);
     }
 }
