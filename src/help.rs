@@ -4,11 +4,78 @@ use eframe::egui::{self, Color32, Context, Id, RichText, Ui};
 const IMAGES: &[&[&[u8]]] = include!(concat!(env!("OUT_DIR"), "/equations.rs"));
 const GOLD: Color32 = Color32::from_rgb(255, 215, 132);
 
+const DATABASE_TITLE: &str = "Каталог PostgreSQL";
+
 #[derive(Clone)]
-struct Explanation {
-    title: String,
-    description: &'static str,
-    section: usize,
+enum Explanation {
+    Formula {
+        title: String,
+        description: &'static str,
+        section: usize,
+    },
+    Database,
+}
+
+impl Explanation {
+    fn open(self, ui: &Ui) {
+        ui.data_mut(|d| d.insert_temp(Id::new("field-help"), self));
+    }
+}
+
+pub fn database_heading(ui: &mut Ui) {
+    if ui
+        .link(RichText::new(DATABASE_TITLE).heading().strong().color(GOLD))
+        .on_hover_text("Как подключиться к базе и работать с каталогом")
+        .clicked()
+    {
+        Explanation::Database.open(ui);
+    }
+}
+
+fn database_guide(ui: &mut Ui) {
+    ui.colored_label(ACCENT, "1. Подключитесь к базе");
+    ui.label("Запустите PostgreSQL на этом компьютере. В поле «Подключение» уже есть строка подключения. Для стандартной установки проекта она выглядит так.");
+    ui.add(
+        egui::Label::new(
+            RichText::new(crate::database::DEFAULT_DSN)
+                .monospace()
+                .strong(),
+        )
+        .wrap()
+        .selectable(true),
+    );
+    if ui.button("Скопировать строку подключения").clicked() {
+        ui.ctx().copy_text(crate::database::DEFAULT_DSN.into());
+    }
+    ui.label("Чтобы заменить скрытую строку, щёлкните в поле «Подключение», нажмите Ctrl+A и вставьте свои параметры. Введите пароль пользователя базы в поле «Пароль» и нажмите «Обновить каталог». Внизу окна появится сообщение «Каталог PostgreSQL обновлён». При первом подключении список может быть пустым.");
+    ui.collapsing("Как запустить базу проекта через Docker", |ui| {
+        ui.label("Запустите Docker. В PowerShell откройте папку проекта с compose.yaml и scripts/init_postgres.sql. Выполните команды по очереди. Введите пароль по запросу первой команды.");
+        ui.monospace(r#"$env:MELNITSA_POSTGRES_PASSWORD = (Get-Credential -UserName melnitsa -Message "Пароль базы").GetNetworkCredential().Password"#);
+        ui.monospace("docker compose up -d postgres");
+        ui.label("При первом запуске создаются база, пользователь и схема melnitsa. В поле «Пароль» введите заданный при создании базы пароль. При повторном запуске существующей базы пароль сохраняется.");
+    });
+
+    ui.separator();
+    ui.colored_label(ACCENT, "2. Сохраните или откройте настройки");
+    ui.label("В поле «Имя записи» укажите новое название, например «Помол — вариант 1». Нажмите «Сохранить пресет в базе». Чтобы сохранить другой вариант, выберите новое имя.");
+    ui.label("Найдите запись через «Поиск по каталогу» и нажмите на неё. Пресет сразу меняет исходные данные. Если хотите сохранить текущие настройки, сначала запишите их под отдельным именем.");
+
+    ui.separator();
+    ui.colored_label(ACCENT, "3. Работайте с журналом");
+    ui.label("Для отдельной копии рабочего журнала укажите новое имя и нажмите «Сохранить журнал в базе». Чтобы просмотреть архив, выберите его в каталоге. В «Журнале» выберите серию и нажмите «Продолжить эту серию», если хотите продолжить расчёт.");
+    ui.label("Для регулярной записи включите «Записывать отрезки также в PostgreSQL». Затем в симуляции нажмите «Записать в журнал». После локальной записи программа отправит журнал в базу.");
+    ui.label("Если подключение прервалось, локальная запись сохранится. Восстановите соединение и нажмите «Синхронизировать журнал». Эта команда отправляет локальную историю в базу. При расхождении историй сохраните отдельную копию под новым именем.");
+
+    ui.separator();
+    ui.colored_label(ACCENT, "4. Загрузите Excel или CSV");
+    ui.label("Нажмите «Импорт XLSX / XLS / ZIP…», выберите файл, затем откройте книгу в каталоге. Выберите лист. Кнопка «Выгрузить оригинал…» сохраняет исходную книгу на диск.");
+    ui.label("Для пресета из ячеек выберите «Грансостав» или «Мелющие тела», укажите формат и диапазон. Например, для десяти долей по порядку в одном столбце подойдёт B2:B11. Нажмите «Прочитать диапазон», проверьте результат и нажмите «Установить в исходные данные». Чтобы сохранить компонент отдельно, задайте «Имя записи» и нажмите «Сохранить компонент в базе».");
+    ui.label("Для производственного CSV откройте «Измерения» и найдите раздел «Наблюдаемый расход мелющих тел». Откройте CSV, нажмите «Сохранить журнал в PostgreSQL» и обновите каталог.");
+
+    ui.separator();
+    ui.colored_label(ACCENT, "Если подключение не удалось");
+    ui.label("Проверьте, запущен ли сервер, и сверьте порт, имя базы, пользователя и пароль. В строке подключения для host укажите 127.0.0.1 или ::1. Имя localhost и адреса других компьютеров приложение не принимает.");
+    ui.label("При ручной установке заранее создайте базу и схему melnitsa. Пользователю нужны права на создание таблиц в этой схеме и работу с данными. Приложение создаёт недостающие таблицы при обновлении каталога.");
 }
 
 fn topic(label: &str) -> Option<(&'static str, &'static str)> {
@@ -344,12 +411,12 @@ fn link(ui: &mut Ui, title: &str, display: &str, heading: bool) -> egui::Respons
             .iter()
             .position(|s| s.key == key)
             .expect("Раздел справки");
-        let help = Explanation {
+        Explanation::Formula {
             title: title.into(),
             description,
             section,
-        };
-        ui.data_mut(|d| d.insert_temp(Id::new("field-help"), help));
+        }
+        .open(ui);
     }
     response
 }
@@ -359,11 +426,15 @@ pub fn dialog(ctx: &Context) {
     let Some(item) = ctx.data(|d| d.get_temp::<Explanation>(id)) else {
         return;
     };
+    let title = match &item {
+        Explanation::Formula { title, .. } => title.as_str(),
+        Explanation::Database => DATABASE_TITLE,
+    };
     let size = ctx.content_rect().size();
     let modal = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_width((size.x - 64.).clamp(230., 735.));
         ui.horizontal(|ui| {
-            ui.heading(&item.title);
+            ui.heading(title);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Закрыть").clicked() {
                     ui.close();
@@ -371,18 +442,34 @@ pub fn dialog(ctx: &Context) {
             });
         });
         ui.separator();
+        if matches!(item, Explanation::Database) {
+            ui.set_min_height((size.y - 78.).clamp(125., 760.));
+        }
         egui::ScrollArea::vertical()
-            .id_salt(&item.title)
+            .id_salt(title)
             .max_height((size.y - 120.).max(95.))
-            .show(ui, |ui| {
-                ui.label(RichText::new(item.description).size(17.));
-                ui.add_space(6.);
-                ui.colored_label(ACCENT, SECTIONS[item.section].title);
-                section_ui(ui, item.section);
-            });
+            .show(ui, |ui| match item {
+                Explanation::Database => database_guide(ui),
+                Explanation::Formula {
+                    description,
+                    section,
+                    ..
+                } => {
+                    ui.label(RichText::new(description).size(17.));
+                    ui.add_space(6.);
+                    ui.colored_label(ACCENT, SECTIONS[section].title);
+                    section_ui(ui, section);
+                }
+            })
+            .id
     });
     if modal.should_close() {
-        ctx.data_mut(|d| d.remove::<Explanation>(id));
+        ctx.data_mut(|d| {
+            d.remove::<Explanation>(id);
+            if matches!(item, Explanation::Database) {
+                d.remove::<egui::containers::scroll_area::State>(modal.inner);
+            }
+        });
     }
 }
 

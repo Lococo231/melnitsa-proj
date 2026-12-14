@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 
+pub const DEFAULT_DSN: &str = "host=127.0.0.1 port=5433 dbname=melnitsa user=melnitsa";
+
 #[derive(Clone)]
 pub struct Connection {
     pub dsn: String,
@@ -17,9 +19,7 @@ impl Default for Connection {
         Self {
             dsn: std::env::var("MELNITSA_DATABASE_URL")
                 .or_else(|_| std::env::var("MELNITSA_DSN"))
-                .unwrap_or_else(|_| {
-                    "host=127.0.0.1 port=5433 dbname=melnitsa user=melnitsa".into()
-                }),
+                .unwrap_or_else(|_| DEFAULT_DSN.into()),
             password: std::env::var("PGPASSWORD").unwrap_or_default(),
         }
     }

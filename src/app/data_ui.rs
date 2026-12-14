@@ -173,7 +173,7 @@ impl App {
     }
 
     pub(super) fn database_panel(&mut self, ui: &mut Ui) {
-        ui.heading("Каталог PostgreSQL");
+        crate::help::database_heading(ui);
         let ctx = ui.ctx().clone();
         ui.add_enabled_ui(self.data_job.is_none(), |ui| {
             ui.horizontal_wrapped(|ui| {
