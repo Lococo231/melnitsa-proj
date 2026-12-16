@@ -13,10 +13,11 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from PySide6.QtCore import (QObject, QProcess, QProcessEnvironment, QRunnable, QSignalBlocker,
                             QStandardPaths, QThreadPool, QTimer, Qt, Signal, Slot)
-from PySide6.QtWidgets import QFileDialog, QInputDialog, QLabel, QLineEdit, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton
 
 from component_preset_ui import apply_component
 from component_presets import TITLES
+from database_bootstrap import SNAPSHOT, prepare_database
 from database_browser import DatabaseBrowser
 from operation_timeline import check_continuation, next_segment_config, saved_cement_state
 from operator_export import atomic_output
@@ -86,8 +87,9 @@ def _password_from_pgpass():
         if len(fields) != 5:
             continue
         host, port, database, user, password = fields
-        if (host in ('*', '127.0.0.1', 'localhost') and port in ('*', '5433')
-                and database in ('*', 'melnitsa') and user in ('*', 'melnitsa')):
+        # Общие правила читает сам libpq. В Docker передаём только пароль этой базы.
+        if (host in ('127.0.0.1', 'localhost') and port == '5433'
+                and database == 'melnitsa' and user == 'melnitsa'):
             return password
     return ''
 
@@ -197,7 +199,63 @@ class DatabaseUi(QObject):
         journals.addAction('Сохранить дамп базы PostgreSQL…', self.export_database_dump)
         journals.addAction('Восстановить базу из дампа…', self.restore_database_dump)
         window.menuBar().addAction('База данных…', lambda: self.open_browser())
-        self.retry_journals()
+        self.snapshot_folder = (Path(sys.executable).parent if getattr(sys, 'frozen', False)
+                                else self.resource_root) / 'database'
+        self.setup_notice = QPushButton('База не подключена…')
+        self.setup_notice.clicked.connect(self._show_setup_error)
+        window.statusBar().addPermanentWidget(self.setup_notice)
+        self.setup_notice.hide()
+        if any((self.snapshot_folder / f'{SNAPSHOT}{s}').is_file() for s in ('.dump.age', '.dump')):
+            self._prepare_database()
+        else:
+            self.retry_journals()
+
+    def _show_setup_error(self):
+        dialog = QMessageBox(QMessageBox.Icon.Warning, 'Подготовка PostgreSQL', self.setup_notice.toolTip(),
+                             QMessageBox.StandardButton.Retry | QMessageBox.StandardButton.Close, self.window)
+        dialog.button(QMessageBox.StandardButton.Retry).setText('Повторить')
+        dialog.button(QMessageBox.StandardButton.Close).setText('Закрыть')
+        if dialog.exec() == QMessageBox.StandardButton.Retry:
+            if self.local_db_checking or self.local_db_process or self.archive_preparing or self.archive_process:
+                self.window.statusBar().showMessage('Дождитесь завершения текущей операции с базой.', 5000)
+            else:
+                self._prepare_database()
+
+    def _prepare_database(self):
+        self.setup_notice.hide()
+        self.local_db_checking = True
+        self.storage.snapshot_pending = True
+        self.window.statusBar().showMessage('Проверяется локальная база. При первом запуске Docker может скачать PostgreSQL…')
+
+        def prepared(message, error):
+            self.local_db_checking = False
+            if error is not None:
+                self.setup_notice.setToolTip(_error_message(error))
+                self.setup_notice.show()
+                self.window.statusBar().showMessage(_error_message(error), 30000)
+            else:
+                self.window.statusBar().showMessage(message or 'Подключение к PostgreSQL проверено.', 12000)
+                self._refresh_browser_if_open()
+                if self._history_error is not None:
+                    self._discard_history_lookup()
+                    if not self.window._live_controller.timer.isActive():
+                        self.window._live_controller.submit()
+            self.retry_journals()
+
+        try:
+            root = self._compose_root()
+        except OSError as error:
+            prepared(None, error)
+            return
+        storage, data_folder, stop = self.storage, self.data_folder, self._stop
+        folder = self.snapshot_folder
+
+        def prepare():
+            message = prepare_database(storage, root, folder, data_folder, stop)
+            storage.snapshot_pending = False
+            return message
+
+        self._start(prepare, prepared)
 
     def _archive_block_reason(self, *, restoring=False):
         if (self.busy or self.local_db_process is not None or self.local_db_checking
@@ -502,6 +560,10 @@ class DatabaseUi(QObject):
                     except OSError as save_error:
                         QMessageBox.warning(self.window, 'Пароль PostgreSQL',
                                             f'Подключение работает, но пароль не удалось сохранить: {save_error}')
+                if self.storage.snapshot_pending:
+                    self._prepare_database()
+                    return
+                self.setup_notice.hide()
                 self.window.statusBar().showMessage('Контейнер PostgreSQL запущен, подключение проверено.', 10000)
                 self._retry_timer.start(3000)
                 QTimer.singleShot(3000, self._refresh_browser_if_open)
@@ -529,7 +591,8 @@ class DatabaseUi(QObject):
                                 'Контейнер запущен, но база не ответила за время ожидания. '
                                 'Проверьте журнал Docker и попробуйте обновить каталог позже.')
 
-        if not self._start(self.storage.catalog, checked):
+        probe = self.storage.schema_is_new if self.storage.snapshot_pending else self.storage.catalog
+        if not self._start(probe, checked):
             self.local_db_checking = False
 
     def _refresh_browser_if_open(self):

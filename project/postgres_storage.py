@@ -154,9 +154,10 @@ class PostgresStorage:
         self.dsn = dsn
         self.pending_root = Path(pending_root)
         self._initialized = False
+        self.snapshot_pending = False
 
     @contextmanager
-    def _connect(self):
+    def _connect(self, *, initialize=True):
         target = self._target()
         loopback = ('127.0.0.1', '::1', 'localhost')
         if (target['host'].lower() not in loopback
@@ -167,16 +168,34 @@ class PostgresStorage:
                                       application_name='melnitsa') as conn:
             conn.execute("SET statement_timeout = '15s'")
             conn.execute("SET lock_timeout = '3s'")
-            if not self._initialized:
+            if initialize and not self._initialized:
                 conn.execute("SELECT pg_advisory_xact_lock(hashtext('melnitsa.schema'))")
+                if self.snapshot_pending and self._empty_schema(conn):
+                    raise RuntimeError('Сначала завершите загрузку снимка базы из папки database.')
                 conn.execute(SCHEMA)
             conn.commit()
-            self._initialized = True
+            if initialize:
+                self._initialized = True
             try:
                 yield conn
             except psycopg.errors.UndefinedTable:
                 self._initialized = False
                 raise
+
+    @staticmethod
+    def _empty_schema(conn):
+        return conn.execute("""
+            SELECT EXISTS (SELECT FROM pg_namespace WHERE nspname = 'melnitsa')
+               AND NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = to_regnamespace('melnitsa'))
+        """).fetchone()[0]
+
+    def schema_is_new(self, *, docker_only=False):
+        """Проверить схему до первого CREATE TABLE и отправки очереди."""
+        with self._connect(initialize=False) as conn:
+            # В Compose внешний порт 5433 направлен на внутренний 5432.
+            if docker_only and conn.execute("SELECT inet_server_port()").fetchone()[0] != 5432:
+                return False
+            return self._empty_schema(conn)
 
     def preset_names(self):
         with self._connect() as conn:
