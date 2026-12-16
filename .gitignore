@@ -26,6 +26,7 @@ outputs/
 *.zip
 *.dump
 *.backup
+*.agekey
 
 # Local-only settings
 .env
