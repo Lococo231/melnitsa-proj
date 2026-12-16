@@ -13,7 +13,7 @@ _POOL = None
 
 
 def workers_available() -> int:
-    return min(4,max(2, (os.cpu_count() or 2)-1))
+    return min(2, max(1, (os.cpu_count() or 1) // 4))
 
 
 def _pool():
@@ -45,6 +45,8 @@ def calculate_preview(cfg: dict, parallel: bool = True) -> dict:
     if parallel:
         try:
             run,quality=_pool().submit(_current_slice,shadow,state).result()
+        except ValueError:
+            raise
         except Exception as exc:
             shutdown()
             failure=str(exc)

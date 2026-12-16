@@ -440,6 +440,7 @@ class HelpAnimationWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         controls = QHBoxLayout()
+        layout.addLayout(controls)
         self.pause = QPushButton('Пауза')
         self.pause.setCheckable(True)
         self.pause.toggled.connect(self._toggle)
@@ -455,7 +456,6 @@ class HelpAnimationWidget(QWidget):
         badge = QLabel('Анимация: расчёт кадра в фоне, отрисовка в Qt')
         badge.setStyleSheet('color:#9eb7c8')
         controls.addWidget(badge)
-        layout.addLayout(controls)
         layout.addWidget(self.view, 1)
         self.setMinimumHeight(340)
 

@@ -49,6 +49,7 @@ class SimulationView(QWidget):
         outer.addWidget(self.record_feedback)
 
         actions = QHBoxLayout()
+        outer.addLayout(actions)
         self.run_button = QPushButton('Подобрать план')
         self.run_button.setEnabled(False)
         actions.addWidget(self.run_button, 1)
@@ -56,7 +57,6 @@ class SimulationView(QWidget):
         self.apply_button.setToolTip('Перенести предложенные операции догрузки и выгрузки в план')
         self.apply_button.setEnabled(False)
         actions.addWidget(self.apply_button, 1)
-        outer.addLayout(actions)
 
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs, 1)
@@ -127,14 +127,16 @@ class SimulationView(QWidget):
         self.note.setWordWrap(True)
         graph_layout.addWidget(self.note)
         selection = QHBoxLayout()
-        selection.addWidget(QLabel('График отрезка'))
+        graph_layout.addLayout(selection)
+        chart_label = QLabel('График отрезка')
         self.chart = QComboBox()
+        chart_label.setBuddy(self.chart)
+        selection.addWidget(chart_label)
         for title, key in (('Качество', 'quality'), ('Переход между марками', 'cement'),
                            ('Производительность', 'throughput'),
                            ('Мелющие тела', 'media'), ('Материал и перегородка', 'material')):
             self.chart.addItem(title, key)
         selection.addWidget(self.chart, 1)
-        graph_layout.addLayout(selection)
         self.plot = plot_class()
         self.plot.setMinimumHeight(440)
         self.plot.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)

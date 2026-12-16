@@ -1,23 +1,12 @@
-"""Прогноз сменной работы и *сценарный* подбор изменения загрузки.
-
-Модель качества и закон износа повторно используются из model.py; диаграммы
-не рисуются из заранее заданных чисел. Временная ось -- часы фактической
-работы, остановки между сменами не приводят к износу.
-
-Это дискретный, локальный поиск по ОДНОЙ фракции и одной операции. Он не
-проверяет конструктивную возможность разгрузки и НЕ гарантирует режим цеха.
-"""
+"""Общие часы, износ и операции с загрузкой для рабочего таймлайна."""
 from __future__ import annotations
 
-from copy import deepcopy
 import math
 from math import ceil, isfinite
 
-from model import (MATERIALS, chamber_info, cohort_mass, config_at_time,
-                   initial_cohorts, make_weights, mass_kg, quality_at,
-                   throughput_at, validate, piece_count, mass_for_count_t,
-                   canonical_hour, advance_wear)
-from production_planning import PROFILES, profile_name, assessments
+from model import (MATERIALS, chamber_info, cohort_mass, initial_cohorts,
+                   make_weights, mass_kg,
+                   piece_count, mass_for_count_t, canonical_hour, advance_wear)
 
 METRIC_KEYS = ('r008', 'r0045', 'blaine_proxy')
 MAX_FILL = 0.40  # предварительный верхний технологический предел J
@@ -29,7 +18,7 @@ def hours_of_operation(cfg: dict) -> float:
     hours = float(cfg.get('simulation_hours_per_day', 8))
     if not (1 <= days <= 365 and 0 < hours <= 24 and isfinite(hours)):
         raise ValueError('Период симуляции: 1–365 дней, 0–24 ч работы в день')
-    return days * hours
+    return canonical_hour(days * hours)
 
 
 def operation_day(hour: float, hours_per_day: float) -> str:
@@ -59,11 +48,11 @@ def _clock_grid(cfg: dict, observations: int = 130) -> tuple[list[float], set[fl
         observable.add(t)
     # Точные моменты Q и заранее внесённых догрузок, иначе ошибка в интеграле.
     for row in cfg.get('manual_reloads', []):
-        if 0 <= row['hour'] <= end:
+        if 0 <= canonical_hour(row['hour']) <= end:
             ticks.add(canonical_hour(row['hour']))
             observable.add(canonical_hour(row['hour']))
     for row in cfg.get('throughput_schedule', []):
-        if 0 <= row['hour'] <= end:
+        if 0 <= canonical_hour(row['hour']) <= end:
             ticks.add(canonical_hour(row['hour']))
             observable.add(canonical_hour(row['hour']))
     return sorted(ticks), observable
@@ -88,42 +77,6 @@ def _install_manual(cfg: dict, cohorts: list[dict], when: float) -> None:
 
 def _wear_step(cfg: dict, cohorts: list[dict], ref_w: float, start: float, end: float):
     return advance_wear(cfg,cohorts,ref_w,start,end)
-
-
-def _quality_row(cfg: dict, cohorts: list[dict], hour: float) -> dict:
-    q = quality_at(config_at_time(cfg, hour), cohorts, samples=2)
-    tph = q['product_tph']
-    report = assessments(cfg, q, tph)
-    return {'hour': float(hour), 'r008': float(q['r008']),
-            'r0045': float(q['r0045']), 'blaine_proxy': float(q['blaine_proxy']),
-            'throughput': tph, 'clog_fraction': q['clog_fraction'], 'quality_available': q['quality_available'], 'ok': all(x['ok'] for x in report),
-            'violations': [x['label'] for x in report if not x['ok']]}
-
-
-def _calculate(cfg: dict, ticks: list[float], observed: set[float],
-               ref_w: float, cohorts: list[dict], start: float = 0.,
-               action: dict | None = None, stop_at_first_bad: bool = False,
-               save_states: bool = False):
-    cfg = deepcopy(cfg)
-    results = []
-    states = {}
-    ticks = sorted({canonical_hour(t) for t in ticks if canonical_hour(t) >= canonical_hour(start)})
-    observed = {canonical_hour(t) for t in observed}
-    for i, t in enumerate(ticks):
-        # Ручная догрузка при t = h применяется до контроля состояния.
-        _install_manual(cfg, cohorts, t)
-        if action is not None and t == canonical_hour(action['hour']):
-            _change_media(cfg, cohorts, action)
-        if t in observed or i == 0 or i == len(ticks)-1:
-            entry = _quality_row(cfg, cohorts, t)
-            results.append(entry)
-            if save_states:
-                states[t] = (deepcopy(cohorts),deepcopy(cfg.get('_material_state')))
-            if stop_at_first_bad and not entry['ok']:
-                return results, states
-        if i < len(ticks)-1:
-            _wear_step(cfg, cohorts, ref_w, t, ticks[i+1])
-    return results, states
 
 
 def _group_key(c: dict) -> tuple:
@@ -175,9 +128,11 @@ def _change_media(cfg: dict, cohorts: list[dict], action: dict) -> None:
     group = [c for c in cohorts if _group_key(c) == key and c['n'] > 0]
     available_pieces = sum(int(c['n']) for c in group)
     if not group:
-        return
+        raise ValueError(f"В камере {key[0]} нет фракции {key[1]} {key[2]} Ø{key[3]:g} мм для выгрузки.")
     avg_kg = sum(cohort_mass(c) for c in group) / available_pieces
     pieces = int(action.get('pieces', math.floor(action.get('tons',0.)*1000/avg_kg + 0.5)))
+    if pieces <= 0:
+        raise ValueError('Для выгрузки требуется хотя бы одно целое мелющее тело.')
     allocation = _removal_distribution(group, pieces)
     for c, n_removed in zip(group, allocation):
         if not n_removed:
@@ -258,115 +213,3 @@ def _candidates(cfg: dict, cohorts: list[dict], hour: float, limit: int = 160):
                 fill_new = fill_by_ch[key[0]] + (delta_j if direction=='add' else -delta_j)
                 if MIN_FILL <= fill_new <= MAX_FILL:
                     yield action
-
-
-def _time_in_spec(rows: list[dict], start: float, end: float) -> float:
-    """Сколько часов подряд от вмешательства до ПЕРВОГО нарушения."""
-    if not rows or not rows[0]['ok']:
-        return 0.
-    for row in rows[1:]:
-        if not row['ok']:
-            return max(0., row['hour'] - start)
-    return end-start
-
-
-def simulate_shifts(cfg: dict, optimize: bool = True,
-                    observations: int = 120, candidate_limit: int = 150) -> dict:
-    """Базовая линия и наилучшая из проверенных ОДИНОЧНЫХ коррекций.
-
-    Критерий: максимальная непрерывная длительность соблюдения всех
-    технологических диапазонов после вмешательства; при равенстве -- меньший
-    тоннаж. Никакой ложной гарантии сохранения Q нет (Q задаётся извне).
-    """
-    cfg = deepcopy(cfg)
-    end = hours_of_operation(cfg)
-    cfg['horizon_h'] = end
-    validate(cfg)
-    grid, obs = _clock_grid(cfg, observations)
-    ref = _reference_weight(cfg)
-    base_rows, base_states = _calculate(cfg, grid, obs, ref,
-                                        initial_cohorts(cfg), save_states=True)
-    outcome = {'hours':end, 'days':int(cfg.get('simulation_days',5)),
-               'hours_per_day':float(cfg.get('simulation_hours_per_day',8)),
-               'profile':profile_name(cfg), 'baseline':base_rows,
-               'optimized':None, 'action':None, 'evaluated':0,
-               'first_bad':next((r for r in base_rows if not r['ok']),None)}
-    first = outcome['first_bad']
-    if first is None:
-        outcome['status'] = 'Все рассчитанные контрольные точки соответствуют выбранным целям. Коррекция не требуется.'
-        return outcome
-    if not optimize:
-        outcome['status'] = 'В прогнозе обнаружен выход за технологические цели.'
-        return outcome
-    idx = base_rows.index(first)
-    # Вмешательство при первой предшествующей точке; если t=0 не в норме,
-    # действие предлагается до запуска. Время всегда лежит на расчётной сетке.
-    when = base_rows[max(0, idx-1)]['hour']
-    start_cohorts, material_state = deepcopy(base_states[when])
-    remaining = [t for t in grid if t >= when]
-    # Проверяем качество на каждом из предусмотренных контрольных моментов.
-    observed = {r['hour'] for r in base_rows if r['hour'] >= when}
-    observed.add(when)
-    # Этап 1: быстрый первичный отбор по ~15 точкам. На всех выбранных
-    # вариантах проверяем и промежуточную точку после начала операции.
-    all_observed = sorted(observed)
-    stride = max(1, ceil(len(all_observed) / 15))
-    coarse_observed = set(all_observed[::stride]) | {all_observed[0],all_observed[-1]}
-    if len(all_observed)>1:
-        coarse_observed.add(all_observed[1])
-    shadow = {**cfg, '_material_state':material_state, 'manual_reloads': [r for r in cfg.get('manual_reloads', [])
-                                       if canonical_hour(r['hour']) > when]}
-    shortlist = []
-    for n, action in enumerate(_candidates(cfg, start_cohorts, when)):
-        if n >= candidate_limit:
-            break
-        trial = deepcopy(start_cohorts)
-        try:
-            _change_media(cfg, trial, action)
-            if any(not MIN_FILL <= chamber['fill_j'] <= MAX_FILL
-                   for chamber in chamber_info(cfg, trial)):
-                continue
-            rows, _ = _calculate(shadow, remaining, coarse_observed, ref, trial,
-                                 start=when, stop_at_first_bad=True)
-        except (ValueError, ArithmeticError, OverflowError):
-            continue
-        outcome['evaluated'] += 1
-        duration = _time_in_spec(rows, when, end)
-        if duration <= 0:
-            continue
-        shortlist.append({'action': action, 'coarse_hours': duration})
-    # Этап 2: перепроверка наиболее перспективных вариантов по ВСЕМ контрольным
-    # точкам. Подбор сеточный, следовательно, не заявляем доказательства
-    # глобального оптимума непрерывной задачи.
-    shortlist.sort(key=lambda row: (row['coarse_hours'], -row['action']['tons']), reverse=True)
-    top = None
-    for candidate in shortlist[:12]:
-        action = candidate['action']
-        try:
-            rows, _ = _calculate(shadow, remaining, observed, ref,
-                                 deepcopy(start_cohorts), start=when,
-                                 action=action, stop_at_first_bad=True)
-        except (ValueError, ArithmeticError, OverflowError):
-            continue
-        duration = _time_in_spec(rows, when, end)
-        if duration <= 0:
-            continue
-        score = (duration, -action['tons'])
-        if top is None or score > top['score']:
-            top = {'action': action, 'score': score, 'valid_hours': duration}
-    if top is None:
-        outcome['status'] = ('Не найдено одиночной догрузки/выгрузки, возвращающей все показатели в допустимые пределы. '
-                             'Требуется изменение режима или состава нескольких фракций, проверка технологом.')
-        return outcome
-    action = top['action']
-    suffix, _ = _calculate(shadow, remaining, observed, ref,
-                            deepcopy(start_cohorts), start=when, action=action)
-    # Сравнение строго на общей оси: до вмешательства обе траектории совпадают.
-    prefix = [r for r in base_rows if r['hour'] < when]
-    outcome['optimized'] = prefix + suffix
-    outcome['action'] = {**action, 'valid_hours':top['valid_hours'],
-                         'valid_to':when+top['valid_hours']}
-    outcome['status'] = ('Подобран один сценарий изменения загрузки; '
-                         'длительность нахождения в диапазонах после него '
-                         f'{top["valid_hours"]:g} ч (по дискретным контрольным точкам).')
-    return outcome

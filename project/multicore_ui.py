@@ -86,7 +86,35 @@ class HourPlotImage(QLabel):
         super().mousePressEvent(event)
 
 
-def _show_png_set(panel,result,group,parts):
+_hour_plot_image_class = HourPlotImage
+_png_set_override = None
+_png_set_displayed = None
+
+
+def register_hour_plot_image_class(image_class):
+    global _hour_plot_image_class
+    _hour_plot_image_class = image_class
+
+
+def create_hour_plot_image(panel, parent=None):
+    return _hour_plot_image_class(panel, parent)
+
+
+def register_png_set_override(callback):
+    global _png_set_override
+    _png_set_override = callback
+
+
+def register_png_set_displayed_callback(callback):
+    global _png_set_displayed
+    _png_set_displayed = callback
+
+
+def show_png_set(panel,result,group,parts):
+    if _png_set_override is not None:
+        handled = _png_set_override(panel, result, group, parts)
+        if handled is not None:
+            return handled
     images=result.get('_plot_images',{})
     keys=[f'{group}{i}' for i in range(parts)]
     if not all(key in images for key in keys):
@@ -98,7 +126,7 @@ def _show_png_set(panel,result,group,parts):
         stack.setSpacing(4)
         slots=[]
         for _ in keys:
-            image=HourPlotImage(panel,content)
+            image=create_hour_plot_image(panel,content)
             stack.addWidget(image,1)
             slots.append(image)
         panel._plot_layers.addWidget(content)
@@ -119,6 +147,8 @@ def _show_png_set(panel,result,group,parts):
     panel.set_time_range(result['hours'])
     for img in panel._multicore_images:
         img.set_hour(panel.hour_spin.value())
+    if _png_set_displayed is not None:
+        _png_set_displayed(panel, result, group, parts)
     return True
 
 
@@ -142,17 +172,17 @@ def install(MillWindow):
     previous_draw_fractions=MillWindow._draw_fractions
 
     def plot_history(window,result):
-        if not _show_png_set(window.history_plot,result,'history',3):
+        if not show_png_set(window.history_plot,result,'history',3):
             request_charts(window,result,'history',window.history_plot)
 
     def plot_fraction(window,result):
         choice=window.fraction_combo.currentText()
         category=('ch1' if choice=='Б1К1' else 'ch2' if choice=='Б1К2' else 'all')
-        if not _show_png_set(window.fraction_plot,result,f'fraction_{category}_',3):
+        if not show_png_set(window.fraction_plot,result,f'fraction_{category}_',3):
             request_charts(window,result,'fraction',window.fraction_plot)
 
     def plot_forecast(window,result):
-        if not _show_png_set(window.forecast_plot,result,'forecast',2):
+        if not show_png_set(window.forecast_plot,result,'forecast',2):
             request_charts(window,result,'forecast',window.forecast_plot)
         else:
             rows=result['baseline']
@@ -191,7 +221,7 @@ def install(MillWindow):
     def build(window):
         previous_build(window)
         window._chart_pool=QThreadPool(window)
-        window._chart_pool.setMaxThreadCount(2)
+        window._chart_pool.setMaxThreadCount(1)
         window._charts_loading={}
         window._sim_signals.progress.connect(lambda n,stage,data: progress(window,n,stage,data))
         window._sim_signals.charts_ready.connect(

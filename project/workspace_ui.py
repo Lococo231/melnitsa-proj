@@ -9,6 +9,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from PySide6.QtCore import Qt, QSignalBlocker
+from PySide6.QtGui import QStandardItemModel
 from PySide6.QtWidgets import (
     QFrame, QGroupBox, QLabel, QMessageBox,
     QPushButton, QScrollArea, QTableWidget, QToolButton, QVBoxLayout,
@@ -24,14 +25,21 @@ PALETTE = ['#66cbe1', '#e9ad73', '#95d6ad', '#d4a4ef', '#e5d46f', '#9bbbef']
 def _visible_page(adaptive, index: int, visible: bool):
     # Keeping the original indices preserves older callbacks (3=recommendations,
     # 2=fractions). The compact combo uses the same indices as QTabWidget.
+    model = adaptive.picker.model()
+    if isinstance(model, QStandardItemModel):
+        item = model.item(index)
+    else:
+        item = None
+    if item is not None:
+        item.setEnabled(visible)
+        item.setSelectable(visible)
+    adaptive.picker.view().setRowHidden(index, not visible)
     adaptive.tabs.setTabVisible(index, visible)
-    try:
-        view = adaptive.picker.view()
-        view.setRowHidden(index, not visible)
-    except (AttributeError, RuntimeError):
-        # Fallback for platform-specific QAbstractItemView implementations.
-        adaptive.picker.setItemData(index, None if visible else 0,
-                                    Qt.ItemDataRole.UserRole - 1)
+    if not visible and adaptive.tabs.currentIndex() == index:
+        replacement = next((i for i in range(adaptive.tabs.count())
+                            if adaptive.tabs.isTabVisible(i)), -1)
+        if replacement >= 0:
+            adaptive.tabs.setCurrentIndex(replacement)
 
 
 def _heading(title: str, note: str = '') -> QLabel:
@@ -125,7 +133,9 @@ def _journal_view(window, result):
               'Нет исходного состояния')
     for key,table in window._workspace_log_tables.items():
         _populate(window,table,entries[key])
-    count=sum(map(len,entries.values()))
+    # Смена марки даёт отдельную строку для каждого показателя качества.
+    from operation_timeline import METRICS
+    count = len(entries['media']) + len(entries['parameter']) + len(entries['cement']) // len(METRICS)
     window._workspace_log_status.setText(
         f'Событий в подтверждённых отрезках {count}. '
         'Источник — конфигурация, плановые операции и модельный расчёт. '

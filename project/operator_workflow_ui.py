@@ -1,7 +1,6 @@
 """Справка, экспорт и подтверждённые отрезки работы мельницы."""
 from __future__ import annotations
 
-from copy import deepcopy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -21,9 +20,8 @@ import timeline_ui
 from mill_visual_ui import HelpAnimationWidget
 from operator_export import save_selected_export
 from formula_view import FormulaPanel
-from operation_timeline import remove_consumed_outside_horizon, saved_cement_state
-from simulation_journal import combine_segments
-from ui_data import simulation_period
+from operation_timeline import next_segment_config
+from simulation_journal import combine_segments, history_rows
 from workspace_logic import initial_conditions, journal_tables
 
 
@@ -159,12 +157,8 @@ def resume_series(window, series_id, segments, combined):
     if (str(window._series_id) == str(series_id) and len(window._sim_segments) > len(segments)
             and not window.database.has_journal_conflict()):
         segments, combined = window._sim_segments, window._session_history_result
-    cfg = deepcopy(segments[-1]['snapshot'])
-    cfg['cement_profile'] = saved_cement_state(segments[-1])['profile']
-    days, hours = simulation_period(cfg)
-    cfg['horizon_h'] = days * hours
-    remove_consumed_outside_horizon(cfg, segments[-1]['result']['final_state'])
-    window.load_config(cfg, calculate=False)
+    window.load_config(next_segment_config(segments[-1]), calculate=False)
+    window._chamber_draft.clear()
     set_current_series(window, series_id, segments, combined)
     set_journal_archive(window, select_tab=False)
     window._history_notice = ''
@@ -336,7 +330,6 @@ def export_selected(window, selected: list[str], path: Path):
                 for row in (active[1]['cohort_results'] if active is not None else starting_media(cfg))
             ]
     if 'journal_tables' in selected:
-        from current_results_ui import history_rows
         journal = journal_result(window) or {}
         payload['journal_initial'] = initial_conditions(journal)
         payload['journal_tables'] = {**journal_tables(journal), 'Показатели': history_rows(journal)}
@@ -503,9 +496,26 @@ def install(MillWindow):
         from model_inspection_ui import install_menu
         install_menu(self)
         _build_segment_ui(self)
+        # Keep legacy top-level indices stable while exposing the page inside the simulation.
+        recommendation_tab = self.right.tabs.widget(3)
+        with (QSignalBlocker(self.right.tabs), QSignalBlocker(self.right.picker),
+              QSignalBlocker(self._simulation_view.tabs)):
+            self.right.tabs.removeTab(3)
+            self.right.tabs.insertTab(3, QWidget(), '')
+            self.right.picker.removeItem(3)
+            self.right.picker.insertItem(3, '')
+            self._simulation_view.tabs.addTab(recommendation_tab, 'Рекомендации')
+        workspace_ui._visible_page(self.right, 3, False)
+        recommendation_layout = recommendation_tab.layout()
+        if recommendation_layout is not None:
+            explanation = QLabel(
+                'Подбор проверяет всю длительность симуляции и показывает час каждой операции. '
+                'Операции добавляются в план только после явного подтверждения.')
+            explanation.setWordWrap(True)
+            recommendation_layout.insertWidget(3, explanation)
         # clearer tab texts, keep essence and remove numeric prefixes.
         for idx, text in ((0, 'Обзор'), (1, 'Контроль помола'), (2, 'Мелющие тела'),
-                          (3, 'Рекомендации'), (self.sim_tab_index, 'Симуляция работы'),
+                          (self.sim_tab_index, 'Симуляция работы'),
                           (self.timeline_editor_index, 'Журнал и история')):
             self.right.tabs.setTabText(idx, text)
             self.right.picker.setItemText(idx, text)
@@ -541,9 +551,8 @@ def install(MillWindow):
         set_current_series(self, series_id, segments, combine_segments(segments))
         set_journal_archive(self, select_tab=False)
         self._history_notice = ''
-        with QSignalBlocker(self.cement_profile):
-            self.cement_profile.setCurrentText(cement)
         self.database.record_segment(series_id, segment)
+        self.load_config(next_segment_config(segment), calculate=False)
         self.schedule()
         self.sim_status.setText(f'Отрезок №{segment["index"]} записан. Готовится следующий прогноз.')
 

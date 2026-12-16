@@ -13,6 +13,7 @@ import os
 
 COLORS = ('#66cbe1', '#e9ad73', '#95d6ad', '#d4a4ef', '#e5d46f',
           '#9bbbef', '#e2a2b8', '#8de0d6', '#a5cad9')
+MAX_RENDER_WORKERS = min(2, max(1, (os.cpu_count() or 1) // 4))
 
 
 def _part_png(job):
@@ -201,7 +202,7 @@ def render_timeline_images(result:dict, max_workers:int|None=None,
     if not jobs:
         return {},1,None
     cpu = os.cpu_count() or 1
-    workers = min(max(1,max_workers or cpu-1),8,cpu,len(jobs)) if enabled else 1
+    workers = min(max(1,max_workers or cpu-1),MAX_RENDER_WORKERS,cpu,len(jobs)) if enabled else 1
     if workers <= 1:
         return dict(_part_png(j) for j in jobs),1,None
     try:

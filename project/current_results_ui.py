@@ -2,7 +2,7 @@
 from __future__ import annotations
 import math
 import numpy as np
-from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout,
                                QLabel, QPushButton, QScrollArea, QSizePolicy, QTabWidget,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
@@ -10,32 +10,10 @@ import production_ui
 import workspace_ui
 import timeline_ui
 from operator_workflow_ui import journal_result, set_journal_archive
-from spatial_model import EDGES, granulometry_rows
+from spatial_model import EDGES, granulometry_rows, residue
 from production_planning import PROFILES, profile_name
 from shift_simulation import operation_day
-
-METRICS=(
-    ('throughput','Фактический выпуск','т/ч'),
-    ('production_t','Накопленный выпуск','т'),
-    ('media_mass_t','Масса мелющих тел','т'),
-    ('wear_cumulative_t','Накопленный износ','т'),
-    ('piece_count','Количество мелющих тел','шт'),
-    ('r008','R0,08','%'),('r0045','R0,045','%'),
-    ('blaine_proxy','Блейн (расчётный)','см²/г'),
-    ('clog_fraction','Засорение перегородки','доля'),
-    ('material_hold_t','Запас материала','т'),
-)
-
-def history_rows(result):
-    return [{'Наработка, ч':r['hour'],'Марка цемента':r.get('profile'),
-             'До конца перехода, ч':r.get('cement_remaining_h'),
-             **{f'{name}, {unit}':r.get(key) if r.get('quality_available',True)
-                or key not in ('r008','r0045','blaine_proxy') else None
-                for key,name,unit in METRICS},
-             'Заданная подача, т/ч':r.get('fresh_feed_tph'),
-             'Ограничение загрузки, т/ч':r.get('charge_capacity_tph'),
-             'Качество определено':r.get('quality_available')}
-            for r in (result or {}).get('baseline',[])]
+from simulation_journal import history_rows, METRICS
 
 def _fill(w,table,rows):
     if not rows:
@@ -86,7 +64,8 @@ def _dashboard(w,cement,quality):
     axes=panel.figure.subplots(3,2,squeeze=False)
     rules=PROFILES[cement['profile']] if not cement['remaining_h'] else {}
     for i,(key,title,unit) in enumerate((
-            ('r008','R0,08','%'),('r0045','R0,045','%'),('blaine_proxy','Блейн','см²/г'))):
+            ('r008','R0,08 · расчёт','%'),('r0045','R0,045 · расчёт','%'),
+            ('blaine_proxy','Блейн-прокси','см²/г'))):
         ax=axes[i,0]
         rule=rules.get(key,{})
         lo,hi=rule.get('min'),rule.get('max')
@@ -112,7 +91,8 @@ def _dashboard(w,cement,quality):
     labels=[f"К{c['chamber']}" for c in infos]
     colors=[COLORS[i%len(COLORS)] for i in range(len(infos))]
     _bars(panel,axes[1,1],labels,[c['mass_t'] for c in infos],'Масса мелющих тел','т',colors)
-    _bars(panel,axes[2,1],labels,[100*c['fill_j'] for c in infos],'Заполнение камер','%',colors,limit=100.)
+    _bars(panel,axes[2,1],labels,[100*c['fill_j'] for c in infos],
+          'Расчётное заполнение камер','%',colors,limit=100.)
     panel.canvas.draw_idle()
 
 
@@ -203,6 +183,8 @@ def _segment_graph(w):
         shown_plan = seg.get('plan', {}) or {}
         caption = f'Последняя запись №{seg["index"]} · {seg["cement"]}'
     else:
+        w._spatial_draw_timer.stop()
+        w._spatial_result=None
         w._segment_note.setText('Графики обновятся после расчёта параметров.')
         w._simulation_view.reload_table.setRowCount(0)
         w._simulation_view.reload_table.hide()
@@ -213,6 +195,8 @@ def _segment_graph(w):
         return
     rows=result.get('baseline',[])
     if not rows:
+        w._spatial_draw_timer.stop()
+        w._spatial_result=None
         _empty(panel,'Нет расчётных точек отрезка.')
         return
     plan = shown_plan
@@ -247,13 +231,33 @@ def _segment_graph(w):
         return
     hour=panel.hour_spin.value() if isinstance(previous,tuple) and previous[0]==id(result) else result['hours']
     w._segment_chart_key=cache
+    if key=='spatial':
+        panel.setMinimumHeight(520)
+        panel._suppress_time_cursor=True
+        panel.set_time_range(result['hours'])
+        panel.hour_spin.setValue(min(hour,result['hours']))
+        panel.hour_readout.hide()
+        w._spatial_result=result
+        w._spatial_draw_timer.stop()
+        _draw_spatial(w,panel.hour_spin.value())
+        return
+    if key=='diameter_distribution':
+        panel._suppress_time_cursor=True
+        _diameter_distribution(panel,rows,'hour',reloads)
+        w._simulation_view.note.setText(
+            'Тепловая карта использует фактический текущий диаметр партий. '
+            'При износе их масса перемещается к меньшим диаметрам; горизонтальные метки — плановые догрузки.')
+        return
+    w._spatial_draw_timer.stop()
+    panel._suppress_time_cursor=False
     stacked=key=='media' and compact
     panel.setMinimumHeight(720 if stacked else 440)
     _begin(panel)
     x=[float(r['hour']) for r in rows]
     if key=='quality':
         axes=panel.figure.subplots(3,1,squeeze=False).ravel()
-        metrics=[('r008','R0,08','%'),('r0045','R0,045','%'),('blaine_proxy','Блейн (расчётный)','см²/г')]
+        metrics=[('r008','R0,08 · расчёт','%'),('r0045','R0,045 · расчёт','%'),
+                 ('blaine_proxy','Блейн-прокси','см²/г')]
     elif key=='cement':
         axes = [panel.figure.add_subplot(111)]
         metrics = [('cement_shares', 'Расчётные доли марок', '%')]
@@ -263,13 +267,15 @@ def _segment_graph(w):
     elif key=='media':
         rows_count, columns_count = (4, 1) if stacked else (2, 2)
         axes=panel.figure.subplots(rows_count,columns_count,squeeze=False).ravel()
-        diameter_title='Средний диаметр' if compact else 'Средний диаметр по камерам'
+        diameter_title='Средний текущий Ø' if compact else 'Средний текущий Ø по камерам'
         metrics=[('media_mass_t','Масса загрузки','т'),('piece_count','Количество тел','шт'),
                  ('chamber_diameters_mm',diameter_title,'мм'),
                  ('wear_cumulative_t','Износ за отрезок','т')]
     else:
-        axes=panel.figure.subplots(2,1,squeeze=False).ravel()
-        metrics=[('material_hold_t','Запас материала','т'),('clog_fraction','Засорение перегородки','%')]
+        metrics=[('material_hold_t','Запас материала','т')]
+        if len(rows[-1].get('chamber_diameters_mm',{})) > 1:
+            metrics.append(('clog_fraction','Расчётное засорение перегородки','%'))
+        axes=panel.figure.subplots(len(metrics),1,squeeze=False).ravel()
     for ax,(metric,title,unit) in zip(axes,metrics):
         panel.axis(ax,title,'Часы от начала отрезка',unit)
         if metric=='cement_shares':
@@ -303,6 +309,61 @@ def _segment_graph(w):
     panel.canvas.draw_idle()
 
 
+def _draw_spatial(w,hour):
+    panel=w._segment_plot
+    result=getattr(w,'_spatial_result',None)
+    snapshots=(result or {}).get('spatial_history',[])
+    if not snapshots:
+        panel.figure.clear()
+        ax=panel.figure.add_subplot(111)
+        ax.text(.5,.5,'Для этого расчёта нет пространственных снимков. Пересчитайте симуляцию.',
+                ha='center',va='center',color=INK,transform=ax.transAxes,wrap=True)
+        ax.set_axis_off()
+        panel.canvas.draw_idle()
+        return
+    snapshot=min(snapshots,key=lambda item:abs(item['hour']-hour))
+    actual_hour=float(snapshot['hour'])
+    points=snapshot['profile']
+    _begin(panel)
+    ax=panel.figure.add_subplot(211)
+    bx=panel.figure.add_subplot(212)
+    for chamber in sorted({p['chamber'] for p in points}):
+        group=sorted((p for p in points if p['chamber']==chamber),
+                     key=lambda p:p['position_m'])
+        x=[p['position_m'] for p in group]
+        for sieve in (.63,.08,.045):
+            ax.plot(x,[residue(p['fractions'],sieve)
+                       if p['fractions'] is not None else np.nan for p in group],
+                    label=f'К{chamber} R{sieve:g}')
+        xx=[];yy=[];mass=[]
+        for point in group:
+            for item in point.get('media',[]):
+                if item['mass_t']>0:
+                    xx.append(point['position_m']);yy.append(item['diameter_mm'])
+                    mass.append(item['mass_t'])
+        if xx:
+            bx.scatter(xx,yy,s=[18.+140.*m/max(mass) for m in mass],alpha=.55,
+                       color=COLORS[(chamber-1)%len(COLORS)],label=f'Камера {chamber}')
+    panel.axis(ax,'Остатки материала по длине','Расстояние от входа, м','Полный остаток, %')
+    ax.set_ylim(0,100)
+    ax.legend(ncol=3,fontsize=8,frameon=False,labelcolor=INK)
+    panel.axis(bx,'Мелющие тела по длине','Расстояние от входа, м','Текущий диаметр тел, мм')
+    if bx.get_legend_handles_labels()[0]:
+        bx.legend(frameon=False,labelcolor=INK)
+    bx.text(.01,.01,'Y — текущий Ø; X учитывает запаздывание сегрегации; размер маркера — масса.',
+            transform=bx.transAxes,color=MUTED,fontsize=8)
+    panel.figure.set_layout_engine('constrained')
+    panel.canvas.draw_idle()
+    w._simulation_view.note.setText(
+        f'Пространственный срез на {actual_hour:g} ч '
+        f'(ближайшая расчётная точка к {hour:g} ч). Диаметр на графике текущий; положение по длине учитывает запаздывание сегрегации.')
+
+
+def _schedule_spatial_draw(w):
+    if w._simulation_view.chart.currentData()=='spatial':
+        w._spatial_draw_timer.start()
+
+
 def _plot_cement_shares(ax, rows, x):
     names = sorted({name for row in rows for name, share in row.get('cement_shares', {}).items() if share})
     for i, name in enumerate(names):
@@ -311,6 +372,46 @@ def _plot_cement_shares(ax, rows, x):
     if not names:
         ax.text(.5, .5, 'В записи нет долей марок', color=INK, ha='center', transform=ax.transAxes)
     ax.set_ylim(0, 100)
+
+
+def _diameter_distribution(panel,rows,hour_key,reloads=()):
+    unique=list({row[hour_key]:row for row in rows}.values())
+    times=[row[hour_key] for row in unique]
+    chambers=sorted({ch for row in unique for ch,diameter,mass in row.get('charge_sizes',[])})
+    _begin(panel)
+    if not chambers or not any(row.get('charge_sizes') for row in unique):
+        ax=panel.figure.add_subplot(111)
+        ax.text(.5,.5,'Нет записей о фактических диаметрах партий.',
+                ha='center',va='center',color=INK,transform=ax.transAxes)
+        ax.set_axis_off()
+        panel.time_controls.hide();panel.hour_readout.hide()
+        panel.canvas.draw_idle()
+        return
+    axes=panel.figure.subplots(len(chambers),1,squeeze=False).ravel()
+    diameters=[diameter for row in unique for _,diameter,_ in row.get('charge_sizes',[])]
+    step=.25
+    grid=np.arange(max(0.,math.floor(min(diameters)/step)*step-step),
+                   math.ceil(max(diameters)/step)*step+2*step,step)
+    for ax,chamber in zip(axes,chambers):
+        mass=np.zeros((len(grid),len(unique)))
+        for column,row in enumerate(unique):
+            for ch,diameter,tons in row.get('charge_sizes',[]):
+                if ch!=chamber:continue
+                position=(diameter-grid[0])/step
+                index=min(len(grid)-2,max(0,int(position)))
+                fraction=position-index
+                mass[index,column]+=tons*(1-fraction)
+                mass[index+1,column]+=tons*fraction
+        image=ax.pcolormesh(times,grid,mass,shading='nearest',cmap='viridis')
+        panel.axis(ax,f'Камера {chamber} — масса по текущему диаметру тел',
+                   'Наработка, ч','Текущий диаметр тел, мм')
+        for hour,*_ in reloads:
+            ax.axvline(hour,color='#e9ad73',lw=1,alpha=.7,linestyle=':',label='_nolegend_')
+        cb=panel.figure.colorbar(image,ax=ax,label=f'Масса, т / {step:g} мм')
+        cb.ax.tick_params(colors='#aec0ce',labelsize=8)
+        cb.ax.yaxis.label.set_color('#aec0ce')
+    panel.time_controls.hide();panel.hour_readout.hide();panel._cursor_artists=[]
+    panel.canvas.draw_idle()
 
 
 def _scroll_view(widget):
@@ -390,57 +491,34 @@ def _history_graph(w):
     r=journal_result(w)
     panel=w._journal_graph
     rows=(r or {}).get('baseline',[])
-    panel.figure.clear()
     if not rows:
-        ax=panel.figure.add_subplot(111)
-        ax.text(.5,.5,'Запишите отрезок на вкладке «Симуляция работы»',ha='center',va='center',color='#ebf5fc',transform=ax.transAxes)
-        ax.set_axis_off()
-        panel.time_controls.hide()
-        panel.hour_readout.hide()
-        panel.canvas.draw_idle()
+        _empty(panel,'Запишите отрезок на вкладке «Симуляция работы»')
         return
     key=w._history_graph_kind.currentData()
     x=[r['hour'] for r in rows]
     if key=='distribution':
-        # Вклад каждой партии распределяется линейно между соседними диаметрами.
-        # Действительные часы сохраняются; последний снимок на границе — после события.
-        unique=list({r['hour']:r for r in rows}.values())
-        times=[r['hour'] for r in unique]
-        chambers=sorted({ch for r in rows for ch,d,m in r.get('charge_sizes',[])})
-        if not chambers:
-            ax=panel.figure.add_subplot(111)
-            ax.text(.5,.5,'Нет мелющих тел',ha='center',va='center',color='#ebf5fc')
-        else:
-            axes=panel.figure.subplots(len(chambers),1,squeeze=False)
-            maxd=max(d for r in rows for _,d,_ in r.get('charge_sizes',[]))
-            step=max(1.,math.ceil(maxd/200))
-            grid=np.arange(0.,maxd+2*step,step)
-            for i,ch in enumerate(chambers):
-                ax=axes[i,0]
-                mass=np.zeros((len(grid),len(unique)))
-                for j,r in enumerate(unique):
-                    for c,d,m in r.get('charge_sizes',[]):
-                        if c!=ch:continue
-                        k=int(d/step); frac=d/step-k
-                        mass[k,j]+=m*(1-frac)
-                        mass[k+1,j]+=m*frac
-                image=ax.pcolormesh(times,grid,mass,shading='nearest',cmap='viridis')
-                panel.axis(ax,f'Камера {ch} — распределение по диаметрам','Наработка, ч','Диаметр, мм')
-                cb=panel.figure.colorbar(image,ax=ax,label=f'Масса, т / {step:g} мм')
-                cb.ax.tick_params(colors='#aec0ce',labelsize=8)
-                cb.ax.yaxis.label.set_color('#aec0ce')
+        _diameter_distribution(panel, rows, 'hour')
     else:
+        _begin(panel)
         ax=panel.figure.add_subplot(111)
-        if key == 'cement_shares':
+        if key == 'clog_fraction' and len(rows[-1].get('chamber_diameters_mm',{})) == 1:
+            ax.text(.5,.5,'Засорение перегородки не применяется: выбрана одна камера.',
+                    ha='center',va='center',color=INK,transform=ax.transAxes,wrap=True)
+            ax.set_axis_off()
+        elif key == 'cement_shares':
             panel.axis(ax, 'Расчётные доли марок', 'Наработка, ч', '%')
             _plot_cement_shares(ax, rows, x)
         elif key in ('media_by_fraction_t','diameter_by_fraction_mm','wear_by_fraction_g_t'):
             names=sorted({k for r in rows for k in r.get(key,{})})
             units={'media_by_fraction_t':'т','diameter_by_fraction_mm':'мм','wear_by_fraction_g_t':'г/т'}
-            panel.axis(ax,w._history_graph_kind.currentText(),'Наработка, ч',units[key])
+            titles={'media_by_fraction_t':'Масса партий по начальному диаметру',
+                    'diameter_by_fraction_mm':'Текущий средний диаметр по партиям',
+                    'wear_by_fraction_g_t':'Удельный износ партий'}
+            panel.axis(ax,titles[key],'Наработка, ч',units[key])
             for i,name in enumerate(names):
                 ax.plot(x,[r.get(key,{}).get(name,np.nan) for r in rows],
-                        label=name,color=production_ui.PALETTE[i%len(production_ui.PALETTE)],lw=1.5)
+                        label=name.replace(' · Ø',' · Øнач. '),
+                        color=production_ui.PALETTE[i%len(production_ui.PALETTE)],lw=1.5)
         else:
             _,name,unit=next(v for v in METRICS if v[0]==key)
             panel.axis(ax,name,'Наработка, ч',unit)
@@ -457,15 +535,8 @@ def _history_graph(w):
                     ax.plot(x,values,ls='--',label=label,color='#ff7878')
         if ax.get_legend_handles_labels()[0]:
             ax.legend(fontsize=8,frameon=False,labelcolor='#ebf5fc',ncol=1 if panel.width()<550 else 2)
-    panel.figure.tight_layout(pad=2)
-    if key!='distribution':
         panel.set_time_range(r['hours'])
-    else:
-        # Курсор PlotPanel не предназначен для осей цветовой шкалы.
-        panel.time_controls.hide()
-        panel.hour_readout.hide()
-        panel._cursor_artists=[]
-    panel.canvas.draw_idle()
+        panel.canvas.draw_idle()
 
 def _journal(w):
     r=journal_result(w)
@@ -519,6 +590,7 @@ def install(MillWindow,PlotPanel):
         history_layout=QVBoxLayout(history_root)
         history_layout.setContentsMargins(2,2,2,2)
         archive_layout=QHBoxLayout()
+        history_layout.addLayout(archive_layout)
         archive_button=QPushButton('Архив…')
         archive_button.clicked.connect(lambda: w.database.open_series())
         archive_layout.addWidget(archive_button)
@@ -527,7 +599,6 @@ def install(MillWindow,PlotPanel):
         archive_layout.addWidget(w._journal_current)
         w._journal_current.hide()
         archive_layout.addStretch(1)
-        history_layout.addLayout(archive_layout)
         w._journal_heading=QLabel('Текущая серия')
         w._journal_heading.setTextFormat(Qt.TextFormat.PlainText)
         w._journal_heading.setWordWrap(True)
@@ -553,8 +624,6 @@ def install(MillWindow,PlotPanel):
                 card=metric.parentWidget()
                 card.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Fixed)
                 card.setFixedHeight(72)
-            w.metrics[0].parentWidget().setTitle('Расчётный выпуск, т/ч')
-            w.metrics[1].parentWidget().setTitle('Накопленный износ, т')
             w.quality_status.hide()
             w.derived_label.hide()
             w.overview_plot.setMinimumHeight(420)
@@ -573,13 +642,14 @@ def install(MillWindow,PlotPanel):
             current.addTab(_scroll_view(media),'Мелющие тела')
             psd=QWidget(); pl=QVBoxLayout(psd)
             choices=QHBoxLayout()
+            pl.addLayout(choices)
             w._psd_mode=QComboBox()
-            for title,key in (('Тепловая карта','heatmap'),('Таблица','table'),('График фракции','line')):
+            for title,key in (('Тепловая карта','heatmap'),('Таблица','table'),
+                              ('График фракции','line')):
                 w._psd_mode.addItem(title,key)
             w._psd_fraction=QComboBox();w._psd_fraction.addItems(CLASS_LABELS)
             choices.addWidget(QLabel('Представление:'));choices.addWidget(w._psd_mode,1)
             choices.addWidget(w._psd_fraction,1)
-            pl.addLayout(choices)
             w._psd_fraction.hide()
             w._psd_plot=PlotPanel()
             pl.addWidget(w._psd_plot,1)
@@ -592,9 +662,9 @@ def install(MillWindow,PlotPanel):
             w._history_graph_kind=QComboBox()
             for key,name,unit in METRICS:w._history_graph_kind.addItem(name,key)
             w._history_graph_kind.addItem('Переход между марками', 'cement_shares')
-            for label,key in (('Распределение шаров по диаметрам','distribution'),
-                              ('Масса фракций','media_by_fraction_t'),
-                              ('Диаметры фракций','diameter_by_fraction_mm'),
+            for label,key in (('Фактические диаметры мелющих тел во времени','distribution'),
+                              ('Масса партий по начальному Ø','media_by_fraction_t'),
+                              ('Текущий диаметр по партиям','diameter_by_fraction_mm'),
                               ('Удельный износ фракций','wear_by_fraction_g_t')):
                 w._history_graph_kind.addItem(label,key)
             gl.addWidget(w._history_graph_kind)
@@ -612,6 +682,8 @@ def install(MillWindow,PlotPanel):
                               ('Текущие диаметры партий на часу','media'),('Грансостав по метражам на часу','psd')):
                 w._history_table_kind.addItem(label,key)
             w._history_hour=QComboBox()
+            w._history_hour.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            w._history_hour.setMinimumContentsLength(23)
             row.addWidget(w._history_table_kind,1);row.addWidget(w._history_hour)
             w._history_data=QTableWidget();w._read_only_table(w._history_data)
             w._history_data.setMinimumHeight(300)
@@ -625,6 +697,15 @@ def install(MillWindow,PlotPanel):
         w._psd_mode.currentIndexChanged.connect(lambda *_:_current(w))
         w._psd_fraction.currentIndexChanged.connect(lambda *_:_current(w))
         w._segment_kind.currentIndexChanged.connect(lambda *_:_segment_graph(w))
+        w._simulation_view.chart.addItem('Распределение по длине','spatial')
+        w._simulation_view.chart.addItem('Текущие диаметры мелющих тел во времени','diameter_distribution')
+        w._spatial_draw_timer=QTimer(w);w._spatial_draw_timer.setSingleShot(True)
+        w._spatial_draw_timer.setInterval(150)
+        w._spatial_draw_timer.timeout.connect(
+            lambda:(_draw_spatial(w,w._segment_plot.hour_spin.value())
+                    if w._simulation_view.chart.currentData()=='spatial' else None))
+        w._segment_plot.hour_spin.valueChanged.connect(
+            lambda *_:_schedule_spatial_draw(w))
         w._simulation_view.chart_layout_changed.connect(lambda: _segment_graph(w))
         w.sim_run_btn.clicked.connect(lambda *_:_segment_graph(w))
         _segment_graph(w)

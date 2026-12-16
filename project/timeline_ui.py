@@ -166,9 +166,9 @@ def _dynamic_forecast_plot(window, result: dict) -> None:
 
 def _join_horizontal(parent, label, widget):
     row = QHBoxLayout()
+    parent.addLayout(row)
     row.addWidget(QLabel(label))
     row.addWidget(widget, 1)
-    parent.addLayout(row)
     return row
 
 
@@ -317,6 +317,7 @@ def install(MillWindow):
 
     def make_event_hour(self, lay):
         h=QHBoxLayout()
+        lay.addLayout(h)
         h.addWidget(QLabel('День'))
         self.change_day=QSpinBox()
         self.change_day.setRange(1,365)
@@ -331,7 +332,6 @@ def install(MillWindow):
         self.change_hour_total=QLabel('Наработка: 0 ч')
         h.addWidget(self.change_hour_total)
         h.addStretch(1)
-        lay.addLayout(h)
         def sync(*_):
             duration=self.sim_hours.value()
             self.change_day.setMaximum(self.sim_days.value())
@@ -423,15 +423,12 @@ def install(MillWindow):
             key=self.parameter_key.currentData()
             _,_,lo,hi=PARAMETERS[key]
             self.parameter_value.setRange(lo,hi)
-            try:
-                cfg=self.collect_config(check_schedule_horizon=False)
-                val=(cfg['mills'][0][key] if key in ('rpm','power_kw','diameter_m') else cfg[key])
-            except Exception:
-                val=lo
-            self.parameter_value.setValue(max(lo,min(hi,float(val))))
+            field = self.geometry_fields[key] if key in self.geometry_fields else self.inputs[key]
+            self.parameter_value.setValue(field.value())
         _join_horizontal(lay,'Параметр',self.parameter_key)
         _join_horizontal(lay,'Новое значение',self.parameter_value)
         self.parameter_key.currentIndexChanged.connect(update_range)
+        self._reset_parameter_value = update_range
         update_range()
         warn=QLabel('Диаметр барабана — паспортная геометрия. Его изменение в календаре означает '
                     'замену/реконструкцию конфигурации, а не регулировку вращающейся мельницы.')
@@ -446,6 +443,7 @@ def install(MillWindow):
         self.timeline_editor_index=self.right.tabs.count()
         self.right.addTab(scroll,'Журнал изменений')
         self._refresh_timeline()
+        self.sim_hours.valueChanged.connect(self._refresh_timeline)
 
     def build_change_tables(self,layout,key):
         layout.addWidget(QLabel('Запланированные события'))
@@ -529,6 +527,7 @@ def install(MillWindow):
         self._media_events=deepcopy(cfg.get('media_events',[]))
         self._parameter_events=deepcopy(cfg.get('parameter_events',[]))
         self._refresh_timeline()
+        self._reset_parameter_value()
         if calculate:
             self.schedule()
 

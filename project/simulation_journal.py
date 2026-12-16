@@ -4,6 +4,37 @@ from __future__ import annotations
 from copy import deepcopy
 
 
+METRICS = (
+    ('throughput', 'Фактический выпуск', 'т/ч'),
+    ('production_t', 'Накопленный выпуск', 'т'),
+    ('media_mass_t', 'Масса мелющих тел', 'т'),
+    ('wear_cumulative_t', 'Накопленный износ', 'т'),
+    ('piece_count', 'Количество мелющих тел', 'шт'),
+    ('r008', 'R0,08 · расчёт', '%'),
+    ('r0045', 'R0,045 · расчёт', '%'),
+    ('blaine_proxy', 'Блейн-прокси', 'см²/г'),
+    ('clog_fraction', 'Засорение перегородки (2 камеры)', 'доля'),
+    ('material_hold_t', 'Запас материала', 'т'),
+)
+
+
+def history_rows(result):
+    return [{'Наработка, ч': row['hour'],
+             'Отрезок': row.get('_segment_index', result.get('segment_index', 1)),
+             'Час отрезка': row.get('_local_hour', row['hour']),
+             'Марка цемента': row.get('profile'),
+             'До конца перехода, ч': row.get('cement_remaining_h'),
+             **{f'{name}, {unit}': None if key == 'clog_fraction' and
+                    len(row.get('chamber_diameters_mm', {})) == 1 else
+                row.get(key) if row.get('quality_available', True)
+                or key not in ('r008', 'r0045', 'blaine_proxy') else None
+                for key, name, unit in METRICS},
+             'Заданная подача, т/ч': row.get('fresh_feed_tph'),
+             'Ограничение загрузки, т/ч': row.get('charge_capacity_tph'),
+             'Качество определено': row.get('quality_available')}
+            for row in (result or {}).get('baseline', [])]
+
+
 def _offset_table_rows(rows: list[dict], offset: float, key='Час наработки',
                        day_offset: float = 0.0,
                        hours_per_day: float | None = None) -> list[dict]:
@@ -52,6 +83,7 @@ def combine_segments(segments: list[dict]) -> dict | None:
             nr = deepcopy(row)
             nr['hour'] = float(nr.get('hour', 0.0)) + offset
             nr['_segment_index'] = index
+            nr['_local_hour'] = row['hour']
             total['baseline'].append(nr)
         for row in result.get('optimized') or []:
             nr = deepcopy(row)

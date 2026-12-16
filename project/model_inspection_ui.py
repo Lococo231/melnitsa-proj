@@ -3,13 +3,13 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QDoubleValidator
 from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,
     QDoubleSpinBox,QFormLayout,QPushButton,QFileDialog,QMessageBox,QTableWidget,
-    QTableWidgetItem,QDialogButtonBox,QAbstractItemView,QTabWidget)
+    QTableWidgetItem,QDialogButtonBox,QAbstractItemView,QTabWidget,QGroupBox)
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from model import state_at_hour, quality_at
-from spatial_model import residue
 
 
 def _dialog(window,title):
@@ -40,46 +40,10 @@ def _table(t,headers,rows):
 def _hour(layout,run):
     box=QDoubleSpinBox(); box.setDecimals(3); box.setRange(0,run['rows'][-1]['hours'])
     box.setSuffix(' ч'); box.setValue(box.maximum()); box.setKeyboardTracking(False)
-    row=QHBoxLayout(); row.addWidget(QLabel('Наработка (последний расчёт)')); row.addWidget(box)
+    row=QHBoxLayout()
     layout.addLayout(row)
+    row.addWidget(QLabel('Наработка (последний расчёт)')); row.addWidget(box)
     return box
-
-
-def show_spatial(window):
-    try: run=_payload(window)
-    except ValueError as exc:
-        QMessageBox.warning(window,'Пространственная модель',str(exc)); return
-    d,l=_dialog(window,'Распределение по длине мельницы')
-    hour=_hour(l,run)
-    label=QLabel(); label.setWordWrap(True); l.addWidget(label)
-    fig=Figure(layout='constrained'); canvas=FigureCanvasQTAgg(fig); l.addWidget(canvas)
-    table=QTableWidget(); l.addWidget(table)
-    def draw():
-        try:
-            cfg,cohorts=state_at_hour(run,hour.value())
-            q=quality_at(cfg,cohorts,samples=2)
-            points=q['spatial_profile']
-            fig.clear(); ax=fig.add_subplot(211); bx=fig.add_subplot(212)
-            for ch in sorted({p['chamber'] for p in points}):
-                pp=[p for p in points if p['chamber']==ch]
-                x=[p['position_m'] for p in pp]
-                for s in (.63,.08,.045):
-                    ax.plot(x,[residue(p['fractions'],s) if p['fractions'] is not None else float('nan') for p in pp],
-                            label=f'К{ch} R{s:g}')
-                for p in pp:
-                    for m in p.get('media',[]):
-                        if m['mass_t']>0:
-                            bx.scatter(p['position_m'],m['diameter_mm'],s=min(150,8*m['mass_t']),color='tab:blue',alpha=.5)
-            ax.set(ylabel='Полный остаток, %',ylim=(0,100)); ax.legend(ncol=3,fontsize=8)
-            bx.set(xlabel='Расстояние от входа, м',ylabel='Текущий диаметр тел, мм')
-            bx.set_title('Размер маркера пропорционален массе тел в зоне (до ограничения масштаба)')
-            canvas.draw_idle()
-            label.setText(f"Выпуск {q['product_tph']:.2f} т/ч; засорение {100*q['clog_fraction']:.1f}%; запас {q['material_hold_t']:.2f} т")
-            _table(table,['Камера','Метраж, м','J, %','Материал, т','Шары, т'],
-                   [[p['chamber'],p['position_m'],100*p['fill_j'],p.get('hold_t'),sum(m['mass_t'] for m in p['media'])]
-                    for p in points if 'media' in p])
-        except Exception as exc: label.setText(str(exc))
-    hour.valueChanged.connect(draw); draw(); d.exec()
 
 
 def show_diagrams(window):
@@ -209,47 +173,9 @@ def show_parameters(window):
 
 
 def install_menu(window):
-    window.model_menu.addAction('Распределение по длине и наработке…',lambda:show_spatial(window))
     window.model_menu.addAction('Импорт и сравнение заводских диаграмм…',lambda:show_diagrams(window))
     window.model_menu.addAction('Коэффициенты пространственной модели…',lambda:show_parameters(window))
-    window.model_menu.addAction('Прогноз догрузки на выбранном часу…',lambda:show_forecast(window))
     window.model_menu.addAction('Обратная оценка состава загрузки…',lambda:show_inverse(window))
-
-
-def show_forecast(window):
-    from production_planning import plan_reload
-    try:run=_payload(window)
-    except ValueError as exc:
-        QMessageBox.warning(window,'Прогноз догрузки',str(exc));return
-    d,l=_dialog(window,'Прогноз догрузки в текущем состоянии')
-    hour=_hour(l,run)
-    form=QFormLayout();l.addLayout(form)
-    horizon=QDoubleSpinBox();horizon.setRange(.25,168);horizon.setValue(24);horizon.setSuffix(' ч')
-    form.addRow('Прогноз при постоянном режиме',horizon)
-    note=QLabel('Проверяются варианты догрузки и переходный процесс. Никакие операции автоматически не применяются.')
-    note.setWordWrap(True);l.addWidget(note)
-    button=QPushButton('Подобрать');l.addWidget(button)
-    table=QTableWidget();l.addWidget(table)
-    pool=ThreadPoolExecutor(max_workers=1);cancel=Event();timer=QTimer(d);timer.setInterval(100)
-    future=None
-    def start():
-        nonlocal future
-        button.setEnabled(False);hour.setEnabled(False);horizon.setEnabled(False)
-        table.setRowCount(0);note.setText('Расчёт вариантов…')
-        future=pool.submit(plan_reload,run['config'],run,hour=hour.value(),forecast_h=horizon.value(),cancelled=cancel.is_set)
-        timer.start()
-    def poll():
-        if future is None or not future.done():return
-        timer.stop();button.setEnabled(True);hour.setEnabled(True);horizon.setEnabled(True)
-        try:
-            result=future.result()
-            note.setText(result['status']+f" Проверено вариантов: {result['evaluated']}.")
-            _table(table,['Камера','Тип','Материал','Диаметр, мм','Догрузка, т'],
-                [[r['chamber'],r['type'],r['material'],r['diameter_mm'],r['initial_t']] for r in result['rows']])
-        except Exception as exc:note.setText(str(exc))
-    button.clicked.connect(start);timer.timeout.connect(poll)
-    try:d.exec()
-    finally:timer.stop();cancel.set();pool.shutdown(wait=False,cancel_futures=True)
 
 
 def show_inverse(window):
@@ -263,9 +189,14 @@ def show_inverse(window):
                 'Допустимые размеры и суммарная масса по камерам берутся из текущей загрузки. '
                 'Пропуски оставьте пустыми. Результат неоднозначен и не применяется автоматически.')
     note.setWordWrap(True);l.addWidget(note)
-    f=QFormLayout();l.addLayout(f);fields={}
+    measurements=QGroupBox('Измеренные полные остатки, %')
+    f=QFormLayout(measurements);l.addWidget(measurements);fields={}
     for s in (.63,.2,.08,.045,.032,.02,.01):
-        box=QLineEdit();f.addRow(f'R{s:g}, %',box);fields[s]=box
+        box=QLineEdit()
+        box.setPlaceholderText('Пусто — нет замера')
+        box.setValidator(QDoubleValidator(0.,100.,3,box))
+        box.setMinimumHeight(30)
+        f.addRow(f'R{s:g}',box);fields[s]=box
     button=QPushButton('Оценить составы');l.addWidget(button)
     variants=QComboBox();l.addWidget(variants)
     table=QTableWidget();l.addWidget(table)
@@ -276,6 +207,10 @@ def show_inverse(window):
         try:measured={s:float(b.text().strip().replace(',','.')) for s,b in fields.items() if b.text().strip()}
         except ValueError:
             note.setText('Введите числовые остатки, в процентах.');return
+        if not measured:
+            note.setText('Укажите хотя бы один измеренный остаток.');return
+        if any(not 0.<=value<=100. for value in measured.values()):
+            note.setText('Полный остаток должен быть от 0 до 100%.');return
         result=None;variants.clear();table.setRowCount(0)
         button.setEnabled(False)
         for b in fields.values():b.setEnabled(False)

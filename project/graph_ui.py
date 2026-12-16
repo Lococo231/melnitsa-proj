@@ -1,16 +1,11 @@
-"""Adaptive Qt sizing + sharp, aspect-preserving media-wear charts.
-
-Installed last after staged_results_ui and existing workspace/multicore plugins.
-No Qt widget is created in a multiprocessing worker. The Agg renderer receives
-requested image dimensions and returns PNG to the GUI via existing signals.
-"""
+"""Adaptive Qt layout and asynchronous high-DPI rendering for mill charts."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QObject, QEvent, QRectF, QTimer, QRunnable
 from PySide6.QtGui import QImage, QPainter, QPen, QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
-    QLabel, QScrollArea, QSizePolicy, QSlider, QSplitter, QTableWidget, QWidget,
+    QComboBox, QFormLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy,
+    QSplitter, QWidget,
 )
 
 import multicore_ui
@@ -35,16 +30,9 @@ def _fit_rect(widget: QWidget, image: QImage) -> QRectF:
                   rect.top() + (rect.height()-height)/2., width, height)
 
 
-def _patch_chart_label():
-    """QLabel.setScaledContents(True) distorts PNG when the splitter moves."""
-    cls = multicore_ui.HourPlotImage
-    if getattr(cls, '_adaptive_paint_installed', False):
-        return
-    cls._adaptive_paint_installed = True
-    original_init = cls.__init__
-
-    def init(self, panel, parent=None):
-        original_init(self, panel, parent)
+class _ResponsiveHourPlotImage(multicore_ui.HourPlotImage):
+    def __init__(self, panel, parent=None):
+        super().__init__(panel, parent)
         self._adaptive_image = QImage()
         self.setScaledContents(False)
         self.setMinimumWidth(0)
@@ -64,74 +52,41 @@ def _patch_chart_label():
         # PNG pixel dimensions must not trigger relayout of Qt parent widgets.
         self.update()
 
-    def paint_event(self, event):
+    def paintEvent(self, event):
         img = getattr(self, '_adaptive_image', None)
-        if img is None or img.isNull():
-            # Avoid the original pixmap stretching even if old cached images exist.
-            painter = QPainter(self)
-            painter.fillRect(self.rect(), QColor('#162a3d'))
-            painter.end()
-            return
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor('#162a3d'))
+        if img is None or img.isNull():
+            painter.end()
+            return
         target = _fit_rect(self, img)
         if target.isEmpty():
             painter.end()
             return
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.drawImage(target, img)
-        # Matplotlib axes: left=.105, right=.785 for a side legend; all plot
-        # coordinates must refer to the actual painted image, not the QLabel.
         left = float(getattr(self, 'left_fraction', .105))
-        right = .785
         frac = max(0., min(1., float(getattr(self, 'hour', 0.)) /
                                  max(.001, float(getattr(self, 'end', 1.)))))
-        x = target.left() + (left + (right-left)*frac)*target.width()
+        x = target.left() + (left + (.785-left)*frac)*target.width()
         painter.setPen(QPen(QColor(238, 246, 255, 195), 1,
                             Qt.PenStyle.DashLine))
         painter.drawLine(round(x), round(target.top()+.16*target.height()),
                          round(x), round(target.top()+.78*target.height()))
         painter.end()
 
-    def mouse_press(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            img = getattr(self, '_adaptive_image', None)
-            if img is not None and not img.isNull():
-                target = _fit_rect(self, img)
-                if target.width() > 1 and target.left() <= event.position().x() <= target.right():
-                    left = float(getattr(self, 'left_fraction', .105))
-                    lo = target.left() + left*target.width()
-                    hi = target.left() + .785*target.width()
-                    fraction = max(0., min(1., (event.position().x()-lo)/max(1.,hi-lo)))
-                    self.panel.hour_spin.setValue(fraction*self.end)
-                    return
-        # The old implementation assumes a stretched image; do not run that.
+    def mousePressEvent(self, event):
+        img = getattr(self, '_adaptive_image', None)
+        if event.button() == Qt.MouseButton.LeftButton and img is not None and not img.isNull():
+            target = _fit_rect(self, img)
+            if target.width() > 1 and target.left() <= event.position().x() <= target.right():
+                left = float(getattr(self, 'left_fraction', .105))
+                lo = target.left() + left*target.width()
+                hi = target.left() + .785*target.width()
+                fraction = max(0., min(1., (event.position().x()-lo)/max(1.,hi-lo)))
+                self.panel.hour_spin.setValue(fraction*self.end)
+                return
         QWidget.mousePressEvent(self, event)
-
-    cls.__init__ = init
-    cls.set_image = set_image
-    cls.paintEvent = paint_event
-    cls.mousePressEvent = mouse_press
-
-
-class _FractionJob(QRunnable):
-    """Render only the selected fraction metric at the *actual* panel aspect."""
-    def __init__(self, generation, image_key, result, size, signals):
-        super().__init__()
-        self.generation = generation
-        self.image_key = image_key
-        self.result = result
-        self.size = size
-        self.signals = signals
-
-    def run(self):
-        try:
-            images, workers, warning = render_timeline_images(
-                self.result, groups=(self.image_key,), target_size=self.size)
-            self.signals.charts_ready.emit(
-                self.generation, 'fraction', (images, workers, warning))
-        except Exception as exc:
-            self.signals.charts_failed.emit(self.generation, 'fraction', str(exc))
 
 
 def _desired_size(panel):
@@ -162,7 +117,7 @@ def _sync_fraction_generation(window):
 
 def _show_one_fraction(panel, result, group, parts):
     if not group.startswith('fraction_'):
-        return _show_one_fraction._original(panel, result, group, parts)
+        return None
     window = panel.window()
     _sync_fraction_generation(window)
     stages = getattr(window, '_media_stages', None)
@@ -195,7 +150,7 @@ def _show_one_fraction(panel, result, group, parts):
         panel._plot_layers.setCurrentWidget(panel._fraction_wait_label)
         return True
     if not hasattr(panel, '_fraction_single_image'):
-        image = multicore_ui.HourPlotImage(panel, panel)
+        image = multicore_ui.create_hour_plot_image(panel, panel)
         panel._plot_layers.addWidget(image)
         panel._fraction_single_image = image
         panel.hour_spin.valueChanged.connect(image.set_hour)
@@ -317,20 +272,11 @@ def _reflow_forms(window):
         table.setMinimumWidth(0)
 
 
-def install(MillWindow):
-    if getattr(MillWindow, '_adaptive_responsive_installed', False):
-        return
-    MillWindow._adaptive_responsive_installed = True
-    old_build = MillWindow._build
-    old_schedule = MillWindow.schedule
-    _patch_chart_label()
-    if not hasattr(_show_one_fraction, '_original'):
-        _show_one_fraction._original = multicore_ui._show_png_set
-        multicore_ui._show_png_set = _show_one_fraction
+def _install_responsive(MillWindow):
+    multicore_ui.register_hour_plot_image_class(_ResponsiveHourPlotImage)
+    multicore_ui.register_png_set_override(_show_one_fraction)
 
-    def build(window):
-        window._adaptive_ready = False
-        old_build(window)
+    def setup(window):
         window._fraction_sizes = {}
         window._fraction_failures = set()
         window._fraction_working = False
@@ -362,7 +308,9 @@ def install(MillWindow):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         window._fraction_metric.setSizePolicy(QSizePolicy.Policy.Ignored,
                                               QSizePolicy.Policy.Fixed)
-        row.insertWidget(max(0,row.count()-1),QLabel('Показатель:'))
+        metric_label = QLabel('Показатель:')
+        metric_label.setBuddy(window._fraction_metric)
+        row.insertWidget(max(0,row.count()-1),metric_label)
         row.insertWidget(max(0,row.count()-1),window._fraction_metric,1)
         window._fraction_metric.currentIndexChanged.connect(
             lambda _:window._draw_fractions())
@@ -383,8 +331,9 @@ def install(MillWindow):
         window._fraction_requested=(key,size)
         window._fraction_sizes[key]=size
         window._charts_loading['fraction']=window._sim_generation
-        window._chart_pool.start(_FractionJob(
-            window._sim_generation, key, result, size, window._sim_signals))
+        window._chart_pool.start(RenderJob(
+            window._sim_generation, 'fraction', key, result, size,
+            window._sim_signals))
 
     def _finished_fraction(window,n,g,failed,error=''):
         if g != 'fraction' or n != getattr(window, '_fraction_generation', None):
@@ -413,15 +362,266 @@ def install(MillWindow):
             return
         window._draw_fractions()
 
-    def schedule(window,*args):
-        # A new timeline invalidates pending resize render requests.
+    def invalidate(window):
         if getattr(window,'_adaptive_ready',False):
             window._fraction_working=False
             window._fraction_generation=None
             window._fraction_sizes.clear()
             window._fraction_failures.clear()
-        return old_schedule(window,*args)
+    MillWindow._setup_responsive_graphs = setup
+    MillWindow._invalidate_responsive_graphs = invalidate
+    MillWindow._request_fraction_image = request_fraction
+
+MIN_CHANGE_PX = 44
+MIN_CHANGE_RATIO = 0.09
+RESIZE_DELAY_MS = 360
+
+
+def display_size(panel, images: int = 1) -> tuple[int, int]:
+    """Return logical viewport size of one plot, excluding hours toolbar."""
+    controls = panel.time_controls.height() if panel.time_controls.isVisible() else 38
+    readout = panel.hour_readout.height() if panel.hour_readout.isVisible() else 0
+    content = panel.contentsRect()
+    width = max(290, content.width() - 14)
+    height = max(155, (content.height() - controls - readout - 12) // max(1, images))
+    # Renderer creates 2 pixels per logical pixel for crisp HiDPI display.
+    return width, height
+
+
+def changed_size(previous, wanted):
+    if previous is None:
+        return True
+    return any(abs(old - new) >= max(MIN_CHANGE_PX, old * MIN_CHANGE_RATIO)
+               for old, new in zip(previous, wanted))
+
+
+class RenderJob(QRunnable):
+    """Compute bytes outside Qt; emit tagged result using existing signals."""
+    def __init__(self, generation, tag, group, result, size, signals):
+        super().__init__()
+        self.generation = generation
+        self.tag = tag
+        self.group = group
+        # Drop already-rendered PNGs before pickling a possibly large result.
+        self.result = {k: v for k, v in result.items() if k != '_plot_images'}
+        self.size = size
+        self.signals = signals
+
+    def run(self):
+        try:
+            images, workers, warning = render_timeline_images(
+                self.result, groups=(self.group,), target_size=self.size)
+            self.signals.charts_ready.emit(
+                self.generation, self.tag, (images, workers, warning))
+        except Exception as exc:
+            self.signals.charts_failed.emit(
+                self.generation, self.tag, str(exc))
+
+
+class ResizeObserver(QObject):
+    def __init__(self, window):
+        super().__init__(window)
+        self.owner = window
+
+    def eventFilter(self, widget, event):
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            owner = self.owner
+            if getattr(owner, '_all_graphs_ready', False):
+                if event.type() == QEvent.Type.Resize and hasattr(widget, 'canvas'):
+                    canvas = widget.canvas
+                    if canvas.isVisible():
+                        if canvas.updatesEnabled():
+                            canvas.setUpdatesEnabled(False)
+                            owner._resize_paused_canvases.append(canvas)
+                        overlay = getattr(widget, '_resize_overlay', None)
+                        if overlay is not None:
+                            overlay.setGeometry(widget._plot_layers.rect())
+                            overlay.show()
+                            overlay.raise_()
+                    owner._canvas_resume_timer.start()
+                owner._all_graphs_resize_timer.start()
+        return False
+
+
+def _result(window, group=None):
+    result = getattr(window, '_timeline_outcome', None)
+    if group == 'history':
+        result = getattr(window, '_session_history_result', None) or result
+    if (result is None or getattr(window, '_sim_dirty', True)
+            or not getattr(window, '_workspace_ui_built', False)):
+        return None
+    return result
+
+
+def install(MillWindow):
+    if getattr(MillWindow, '_all_graphs_responsive_installed', False):
+        return
+    _install_responsive(MillWindow)
+    MillWindow._all_graphs_responsive_installed = True
+    previous_build = MillWindow._build
+    previous_schedule = MillWindow.schedule
+
+    def request(window, group: str, panel, count: int, result):
+        """Render one visible group only, at the current display dimensions."""
+        if not getattr(window, '_all_graphs_ready', False) or not panel.isVisible():
+            return
+        size = display_size(panel, count)
+        token = 'adaptive:' + group
+        generation = window._sim_generation
+        if window._all_graphs_cache_generation != generation:
+            # A new explicit simulation run can start without schedule().
+            # Never reuse PNG-size metadata from the previous result.
+            window._all_graphs_sizes.clear()
+            window._all_graphs_pending.clear()
+            window._all_graphs_cache_generation = generation
+        request_key = (generation, size)
+        pending = window._all_graphs_pending.get(group)
+        if pending is not None:
+            # A newer size will be dispatched when the existing job completes.
+            return
+        if not changed_size(window._all_graphs_sizes.get(group), size):
+            return
+        window._all_graphs_pending[group] = request_key
+        window._chart_pool.start(RenderJob(
+            generation, token, group, result, size, window._sim_signals))
+
+    def png_set_displayed(panel, result, group, parts):
+        if group in ('history', 'forecast'):
+            owner = panel.window()
+            if getattr(owner, '_all_graphs_ready', False):
+                request(owner, group, panel, parts, result)
+
+    multicore_ui.register_png_set_displayed_callback(png_set_displayed)
+
+    def resized(window):
+        result = _result(window)
+        if result is None:
+            return
+        outer = window.right.tabs.currentIndex()
+        if outer == window.history_index and window.history_plot.isVisible():
+            multicore_ui.show_png_set(window.history_plot, _result(window, 'history'), 'history', 3)
+        elif outer == 2 and window.fraction_plot.isVisible():
+            stages = getattr(window, '_media_stages', None)
+            if stages is None or stages.currentIndex() == 1:
+                # The responsive layout above already renders one
+                # chosen fraction metric at the current real panel dimensions.
+                window._draw_fractions()
+        elif outer == 6 and window.forecast_plot.isVisible():
+            multicore_ui.show_png_set(window.forecast_plot, result, 'forecast', 2)
+
+    def native_draw(window):
+        """QtAgg already scales by devicePixelRatioF; refresh the vector canvas."""
+        panels = (window.overview_plot, window.quality_plot,
+                  window.start_plot, window.fraction_plot,
+                  window.history_plot, window._segment_plot)
+        for panel in panels:
+            canvas = panel.canvas
+            if canvas.isVisible() and canvas.width() > 10 and canvas.height() > 10:
+                canvas.draw_idle()
+
+    def resume_canvases(window):
+        canvases, window._resize_paused_canvases = window._resize_paused_canvases, []
+        for canvas in canvases:
+            try:
+                canvas.setUpdatesEnabled(True)
+                if canvas.isVisible():
+                    canvas.draw_idle()
+            except RuntimeError:
+                # The plot may have been destroyed while a nested dialog closed.
+                continue
+
+    def on_ready(window, generation, tag, data):
+        if not tag.startswith('adaptive:'):
+            return
+        group = tag[len('adaptive:'):]
+        queued = window._all_graphs_pending.get(group)
+        if (queued is None or queued[0] != generation
+                or generation != window._sim_generation):
+            return
+        window._all_graphs_pending.pop(group)
+        images, _workers, warning = data
+        result = _result(window, group)
+        if result is None:
+            return
+        if not images:
+            return
+        # multicore_ui handler already merged the PNGs into the result.
+        # Keep the tag's requested size so the next draw will not loop.
+        window._all_graphs_sizes[group] = queued[1]
+        if warning:
+            window.statusBar().showMessage(
+                'Графики подготовлены последовательно: ' + str(warning), 10000)
+        # Existing result cache is already updated by multicore_ui.
+        # Show it once, without another full-window resize cycle.
+        def show_ready():
+            if generation != window._sim_generation:
+                return
+            if group == 'history' and window.right.tabs.currentIndex() == window.history_index:
+                window._render_active()
+            elif group == 'forecast' and window.right.tabs.currentIndex() == 6:
+                window._render_active()
+            # If the latest panel dimensions changed while the background task
+            # ran, schedule only one follow-up render after layout settles.
+            panel = window.history_plot if group == 'history' else window.forecast_plot
+            if panel is not None and panel.isVisible() and changed_size(
+                    queued[1], display_size(panel, 3 if group == 'history' else 2)):
+                window._all_graphs_resize_timer.start()
+        QTimer.singleShot(0, show_ready)
+
+    def on_failed(window, generation, tag, error):
+        if not tag.startswith('adaptive:'):
+            return
+        group = tag[len('adaptive:'):]
+        queued = window._all_graphs_pending.get(group)
+        if queued is None or queued[0] != generation:
+            return
+        window._all_graphs_pending.pop(group)
+        if generation == window._sim_generation:
+            window.statusBar().showMessage(
+                'Невозможно обновить разрешение графика: ' + error, 12000)
+
+    def build(window):
+        window._adaptive_ready = False
+        window._all_graphs_ready = False
+        previous_build(window)
+        window._setup_responsive_graphs()
+        window._all_graphs_pending = {}
+        window._all_graphs_sizes = {}
+        window._all_graphs_cache_generation = -1
+        window._resize_paused_canvases = []
+        window._canvas_resume_timer = QTimer(window)
+        window._canvas_resume_timer.setSingleShot(True)
+        window._canvas_resume_timer.setInterval(180)
+        window._canvas_resume_timer.timeout.connect(lambda: resume_canvases(window))
+        window._all_graphs_resize_timer = QTimer(window)
+        window._all_graphs_resize_timer.setSingleShot(True)
+        window._all_graphs_resize_timer.setInterval(RESIZE_DELAY_MS)
+        window._all_graphs_resize_timer.timeout.connect(lambda: resized(window))
+        window._native_graphs_resize_timer = QTimer(window)
+        window._native_graphs_resize_timer.setSingleShot(True)
+        window._native_graphs_resize_timer.setInterval(100)
+        window._native_graphs_resize_timer.timeout.connect(lambda: native_draw(window))
+        window._all_graphs_observer = ResizeObserver(window)
+        panels = (window._segment_plot, window.overview_plot, window.quality_plot,
+                  window.start_plot, window.fraction_plot, window.history_plot,
+                  window._master_splitter, window.left, window.right)
+        for panel in panels:
+            panel.installEventFilter(window._all_graphs_observer)
+        window._sim_signals.charts_ready.connect(
+            lambda n, group, data: on_ready(window, n, group, data))
+        window._sim_signals.charts_failed.connect(
+            lambda n, group, error: on_failed(window, n, group, error))
+        window._all_graphs_ready = True
+        window._native_graphs_resize_timer.start()
+        window._all_graphs_resize_timer.start()
+
+    def schedule(window, *args):
+        window._invalidate_responsive_graphs()
+        if getattr(window, '_all_graphs_ready', False):
+            window._all_graphs_sizes.clear()
+            window._all_graphs_pending.clear()
+            window._all_graphs_cache_generation = -1
+        return previous_schedule(window, *args)
 
     MillWindow._build = build
     MillWindow.schedule = schedule
-    MillWindow._request_fraction_image = request_fraction

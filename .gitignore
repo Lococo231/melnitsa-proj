@@ -24,8 +24,13 @@ outputs/
 *.exe
 *.spec
 *.zip
+*.dump
+*.backup
 
 # Local-only settings
+.env
+.env.local
+postgres-password
 AGENTS.local.md
 **/AGENTS.local.md
 **/*.local.md

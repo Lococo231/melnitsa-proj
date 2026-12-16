@@ -116,10 +116,14 @@ def validate(cfg: dict, *, check_schedule_horizon: bool = True) -> None:
         hour = float(rr.get("hour", 0.))
         if not math.isfinite(hour) or hour < 0:
             raise ValueError("Час догрузки должен быть конечным и неотрицательным")
+        if check_schedule_horizon and canonical_hour(hour) > canonical_hour(cfg['horizon_h']):
+            raise ValueError(f"Догрузка на {hour:g} ч за пределами отрезка 0–{cfg['horizon_h']:g} ч.")
         if int(rr.get("drum", 1))!=1 or int(rr["chamber"])>len(cfg["mills"][0]["chambers"]) or int(rr["chamber"])<1:
             raise ValueError("Догрузка должна относиться к существующей камере одного барабана")
         if rr["tons"]<=0 or rr["diameter_mm"]<=0 or rr["type"] not in ("Шары","Цильпебс") or rr["material"] not in MATERIALS:
             raise ValueError("Неверная масса, диаметр, тип или материал догрузки")
+        if not piece_count(rr, rr["tons"]):
+            raise ValueError('Масса догрузки меньше массы, требуемой хотя бы для одного тела')
     if not 0.01 <= cfg["step_h"] <= 1000 or not 0 <= cfg["horizon_h"] <= 100000:
         raise ValueError("Неверный шаг или горизонт расчёта")
     if cfg["recycle_ratio"] < 0 or cfg["material_hold_t"] <= 0:
@@ -145,7 +149,7 @@ def validate(cfg: dict, *, check_schedule_horizon: bool = True) -> None:
         if not isinstance(row,dict):raise ValueError('График подачи: неверная строка')
         t,q=row.get('hour'),row.get('tph')
         if (isinstance(t,bool) or not isinstance(t,(int,float)) or not math.isfinite(t)
-                or t < 0 or (check_schedule_horizon and t > cfg['horizon_h'])):
+                or t < 0 or (check_schedule_horizon and canonical_hour(t) > canonical_hour(cfg['horizon_h']))):
             raise ValueError('Час изменения подачи должен попадать в период прогноза')
         if t in times:raise ValueError('Часы изменений подачи не должны повторяться')
         times.add(t)
@@ -254,6 +258,14 @@ def chamber_info(cfg:dict, cohorts:list[dict]) -> list[dict]:
                             mean_d_mm=sum(cohort_mass(c)*c["d"] for c in sub)/max(mass,1e-9),
                             cohorts=sub))
     return out
+
+
+def check_capacity(chambers):
+    """Физическая вместимость отличается от рекомендуемого диапазона заполнения."""
+    for ch in chambers:
+        if ch['fill_j'] > 1. + 1e-10:
+            raise ValueError(f"Камера {ch['chamber']} переполнена ({100*ch['fill_j']:.2f}%). "
+                             'Проверьте внутренний диаметр, длину и массу мелющих тел.')
 
 
 def factors(cfg:dict, cohort:dict, chambers:list[dict]) -> float:
@@ -415,6 +427,7 @@ def simulate_wear(cfg:dict, *, initial_state=None, cancelled=None) -> dict:
         cfg['_material_state']=deepcopy(initial_state['material_state'])
     if not cohorts:raise ValueError("Нужно добавить хотя бы одну фракцию мелющих тел")
     baseline=chamber_info(cfg,cohorts)
+    check_capacity(baseline)
     # Поверхность ЗДОРОВОЙ стартовой загрузки — опорная для GMCR (г/т).
     ref_weights=make_weights(cfg,cohorts,baseline,use_factors=False)
     w_ref=sum(ref_weights) if initial_state is None else float(initial_state['reference_weight'])
@@ -441,6 +454,7 @@ def simulate_wear(cfg:dict, *, initial_state=None, cancelled=None) -> dict:
         if cancelled is not None and cancelled():
             raise InterruptedError('Расчёт износа отменён')
         # Добавленные тела — новая партия с НАЧАЛЬНЫМ диаметром
+        group_start = scheduled_index
         while scheduled_index<len(scheduled) and canonical_hour(scheduled[scheduled_index].get("hour",0))<=t0:
             rr=scheduled[scheduled_index];scheduled_index+=1
             if rr.get("tons",0)<=0:continue
@@ -451,6 +465,8 @@ def simulate_wear(cfg:dict, *, initial_state=None, cancelled=None) -> dict:
             actual_t = mass_for_count_t(row, number)
             cohorts.append({**row,"initial_t":actual_t,"id":len(cohorts),"batch":scheduled_index,"n":number,"d":row["diameter_mm"],"d0":row["diameter_mm"],"initial_kg":actual_t*1000,"cumulative_loss_kg":0})
             events.append({"hour":t0,**row,"tons":actual_t,"count":number})
+        if scheduled_index != group_start:
+            check_capacity(chamber_info(cfg, cohorts))
         # Every boundary snapshot is post-event, including 0 and the horizon.
         ensure_material_state(cfg,cohorts,t0)
         quality=quality_at(config_at_time(cfg,t0),cohorts,samples=1)

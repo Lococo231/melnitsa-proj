@@ -18,7 +18,7 @@ import os
 from threading import Event
 
 from model import (MATERIALS, mass_kg, piece_count, initial_cohorts, cohort_mass,
-                   chamber_info, throughput_at, quality_at, config_at_time,
+                   chamber_info, check_capacity, throughput_at, quality_at, config_at_time,
                    coefficient_at, canonical_hour, cement_transition_hours, validate)
 from production_planning import PROFILES, profile_name, assessments
 from shift_simulation import (_clock_grid, _wear_step, _install_manual,
@@ -83,7 +83,7 @@ def _validate_events(cfg: dict, horizon: float, *, enforce_count_limits=True) ->
         total += len(rows)
         for event in rows:
             h = float(event['hour'])
-            if not math.isfinite(h) or h < 0 or h > horizon:
+            if not math.isfinite(h) or h < 0 or canonical_hour(h) > horizon:
                 raise ValueError(f'{name}: час изменения должен быть в пределах 0–{horizon:g}')
             event['hour'] = h
     if enforce_count_limits and total > 300:
@@ -129,7 +129,7 @@ def _validate_events(cfg: dict, horizon: float, *, enforce_count_limits=True) ->
             event['tons'] = tons
 
 
-def _set_parameter(cfg: dict, key: str, value: float) -> float:
+def _set_parameter(cfg: dict, key: str, value: float, hour: float) -> float:
     if key in ('rpm', 'power_kw'):
         previous = float(cfg['mills'][0][key])
         cfg['mills'][0][key] = value
@@ -145,7 +145,7 @@ def _set_parameter(cfg: dict, key: str, value: float) -> float:
             elif ch['diameter_m'] > value:
                 ch['diameter_m'] = value
     else:
-        previous = float(cfg[key])
+        previous = throughput_at(cfg, hour) if key == 'fresh_feed_tph' else float(cfg[key])
         cfg[key] = value
         if key == 'fresh_feed_tph':
             cfg['throughput_mode'] = 'Измеренная подача, т/ч'
@@ -180,7 +180,8 @@ def _cement_at(cfg: dict, hour: float) -> dict:
 
 
 def _config_row(cfg: dict, cohorts: list[dict], hour: float, reference: float,
-                wear_cumulative_t: float, *, details=False, score_only=False) -> dict:
+                wear_cumulative_t: float, *, details=False, spatial_detail=False,
+                score_only=False) -> dict:
     q = quality_at(_runtime_quality_config(cfg, hour), cohorts, samples=2)
     speed = q['product_tph']
     cement = _cement_at(cfg, hour)
@@ -241,6 +242,9 @@ def _config_row(cfg: dict, cohorts: list[dict], hour: float, reference: float,
                                   for p in q['spatial_profile']]
         row['charge_sizes']=[(c['chamber'],float(c['d']),cohort_mass(c)/1000)
                              for c in cohorts if c['n']>0 and c['d']>0]
+    if spatial_detail:
+        row['spatial_profile']=[{k:p[k] for k in ('chamber','position_m','fractions','media')
+                                 if k in p} for p in q['spatial_profile']]
     return row
 
 
@@ -262,6 +266,7 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
              actions: list[dict] | None = None,
              capture_states: bool = False,
              runtime_states: dict | None = None,
+             spatial_hours: set[float] | None = None,
              resume: tuple[dict, list[dict], float] | None = None,
              stop_at_first_failure: bool = False,
              initial_state: dict | None = None,
@@ -314,6 +319,7 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
             operating['_cement_transition'] = {'start': 0., 'end': cement['remaining_h'],
                                                'shares': cement['shares']}
             change_cement(selected, 0.)
+    check_capacity(chamber_info(operating, cohorts))
     recovery_until=times[0]+float(operating.get('reload_recovery_h',4.)) if times else 0.
     recovered=False
     times = sorted({canonical_hour(t) for t in times})
@@ -331,7 +337,9 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
                 if key not in manual_targets:
                     manual_targets[key] = (target,_group_mass(cohorts,target),
                                            _group_count(cohorts,target))
-            _install_manual(operating, cohorts, now)
+            if manual:
+                _install_manual(operating, cohorts, now)
+                check_capacity(chamber_info(operating, cohorts))
             for target, before_t, before_n in manual_targets.values():
                 after_t = _group_mass(cohorts, target)
                 after_n = _group_count(cohorts, target)
@@ -344,7 +352,9 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
                 if _at_hour(event) != now: continue
                 key = event['parameter']
                 after = float(event['value'])
-                before = _set_parameter(operating, key, after)
+                before = _set_parameter(operating, key, after, now)
+                if key == 'diameter_m':
+                    check_capacity(chamber_info(operating, cohorts))
                 logs['parameter_changes'].append({
                     'Час наработки': now, 'День / час': operation_day(now, days_hours),
                     'Переменная': PARAMETERS[key][0], 'Было': before,
@@ -358,6 +368,7 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
                 before_t = _group_mass(cohorts, target)
                 before_n = _group_count(cohorts, target)
                 _change_media(operating, cohorts, event)
+                check_capacity(chamber_info(operating, cohorts))
                 after_t = _group_mass(cohorts, target)
                 after_n = _group_count(cohorts, target)
                 logs['media_changes'].append({
@@ -375,6 +386,7 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
             before_t = _group_mass(cohorts, target)
             before_n = _group_count(cohorts, target)
             _change_media(operating, cohorts, planned)
+            check_capacity(chamber_info(operating, cohorts))
             logs['media_changes'].append({
                 'Час наработки': now, 'День / час': operation_day(now, days_hours),
                 'Фракция': _description(target),
@@ -387,7 +399,9 @@ def _perform(cfg: dict, times: list[float], observed: set[float],
             from model import ensure_material_state
             ensure_material_state(operating,cohorts,now)
             entry = _config_row(operating, cohorts, now, reference, wear_cumulative_t,
-                                details=capture_states, score_only=stop_at_first_failure)
+                                details=capture_states,
+                                spatial_detail=(spatial_hours is not None and now in spatial_hours),
+                                score_only=stop_at_first_failure)
             entry['production_t']=produced_t
             records.append(entry)
             if capture_states:
@@ -604,28 +618,14 @@ def _emit(callback, stage, payload):
 PLAN_KEYS = ('manual_reloads','media_events','parameter_events','cement_events','throughput_schedule')
 
 
-def remove_consumed_outside_horizon(cfg: dict, state: dict) -> None:
-    for key in PLAN_KEYS:
-        consumed = list(state.get('consumed_plans', {}).get(key, []))
-        if not consumed or key not in cfg:
-            continue
-        retained = []
-        for row in cfg[key]:
-            if row in consumed:
-                consumed.remove(row)
-                if float(row['hour']) > cfg['horizon_h']:
-                    continue
-            retained.append(row)
-        cfg[key] = retained
-
-
 def check_continuation(current: dict, previous_input: dict) -> None:
-    old_mill=previous_input['mills'][0]
-    new_mill=current['mills'][0]
-    geometry=lambda m:(m.get('name'),m['diaphragm_m'],
-                       tuple(ch['length_m'] for ch in m['chambers']))
-    if geometry(old_mill)!=geometry(new_mill):
-        raise ValueError('Изменена мельница или осевая геометрия. Начните новую серию.')
+    def geometry(mill):
+        return (mill.get('name'), mill['diameter_m'], mill['diaphragm_m'],
+                tuple((ch['length_m'], ch.get('diameter_m', mill['diameter_m']))
+                      for ch in mill['chambers']))
+
+    if geometry(previous_input['mills'][0]) != geometry(current['mills'][0]):
+        raise ValueError('Изменена мельница или геометрия камер. Начните новую серию.')
     if current['media']!=previous_input['media']:
         raise ValueError('Начальная загрузка изменена. Для продолжения задайте догрузку/выгрузку в журнале или начните новую серию.')
 
@@ -642,10 +642,59 @@ def saved_cement_state(segment: dict) -> dict:
     return {'profile': profile, 'shares': {profile: 1.}, 'remaining_h': 0.}
 
 
+def _end_settings(cfg):
+    fields = ('mills', 'throughput_mode', 'cement_profile', *PARAMETERS)
+    return {key: deepcopy(cfg[key]) for key in fields if key in cfg}
+
+
+def _saved_settings(segment):
+    result = segment['result']
+    settings = result['final_state'].get('settings')
+    if settings is not None:
+        return settings
+    # Старые журналы содержат план и фактическую конечную точку.
+    cfg = deepcopy(segment['snapshot'])
+    plan = segment.get('plan', cfg)
+    for row in sorted(plan.get('parameter_events', []), key=_at_hour):
+        _set_parameter(cfg, row['parameter'], float(row['value']), _at_hour(row))
+    if plan.get('throughput_schedule') and result.get('baseline'):
+        cfg['fresh_feed_tph'] = result['baseline'][-1]['fresh_feed_tph']
+        cfg['throughput_mode'] = 'Измеренная подача, т/ч'
+    cfg['cement_profile'] = saved_cement_state(segment)['profile']
+    return _end_settings(cfg)
+
+
+def next_segment_config(segment: dict) -> dict:
+    """Редактор следующего отрезка начинает с конечных уставок и пустого плана."""
+    cfg = deepcopy(segment['snapshot'])
+    cfg.update(deepcopy(_saved_settings(segment)))
+    for key in PLAN_KEYS:
+        cfg[key] = []
+    return cfg
+
+
+def continue_segment(cfg: dict, segment: dict) -> dict:
+    """После записи редактор очищен. Все добавленные строки являются новыми."""
+    check_continuation(cfg, next_segment_config(segment))
+    state = deepcopy(segment['result']['final_state'])
+    state['cement_state'] = deepcopy(saved_cement_state(segment))
+    state['consumed_plans'] = {}
+    return {**deepcopy(cfg), '_continuation': state}
+
+
 def continuation_config(cfg: dict, previous: dict, previous_input: dict) -> dict:
     """Продолжить базовую траекторию с новыми уставками, не повторяя старые строки."""
-    check_continuation(cfg, previous_input)
     current=deepcopy(cfg)
+    # Для вызовов со старым снимком переносим уставки, сохраняя явные правки.
+    settings = _saved_settings({'snapshot': previous_input, 'result': previous})
+    for key, value in settings.items():
+        if key == 'mills':
+            for field in ('rpm', 'power_kw', 'diameter_m', 'chambers'):
+                if current['mills'][0][field] == previous_input['mills'][0][field]:
+                    current['mills'][0][field] = deepcopy(value[0][field])
+        elif current.get(key) == previous_input.get(key):
+            current[key] = value
+    check_continuation(current, {**previous_input, **settings})
     _validate_events(current, float('inf'), enforce_count_limits=False)
     state=deepcopy(previous['final_state'])
     if 'cement_state' not in state:
@@ -667,6 +716,35 @@ def continuation_config(cfg: dict, previous: dict, previous_input: dict) -> dict
     state['consumed_plans']=retained
     current['_continuation']=state
     return current
+
+
+def _spatial_snapshot_hours(times: list[float], cfg: dict, limit: int = 64) -> set[float]:
+    """Keep a bounded set of full spatial profiles, prioritizing process events."""
+    ordered=sorted(set(times))
+    if len(ordered)<=limit:
+        return set(ordered)
+    required={ordered[0],ordered[-1]}
+    for key in ('manual_reloads','media_events','cement_events','parameter_events',
+                'throughput_schedule'):
+        for event in cfg.get(key,[]):
+            hour=canonical_hour(_at_hour(event))
+            if hour in ordered:
+                required.add(hour)
+    transition=cement_transition_hours(cfg)
+    for event in cfg.get('cement_events',[]):
+        hour=canonical_hour(_at_hour(event)+transition)
+        if hour in ordered:
+            required.add(hour)
+    if len(required)>=limit:
+        chosen=sorted(required)
+        indexes={round(i*(len(chosen)-1)/(limit-1)) for i in range(limit)}
+        return {chosen[i] for i in indexes}
+    optional=[hour for hour in ordered if hour not in required]
+    slots=limit-len(required)
+    if optional and slots:
+        indexes={round(i*(len(optional)-1)/max(1,slots-1)) for i in range(slots)}
+        required.update(optional[i] for i in indexes)
+    return required
 
 
 def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
@@ -710,16 +788,29 @@ def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
             ticks.append(t)
             observed.add(t)
     ticks = sorted(set(ticks))
+    recordable = {canonical_hour(t) for t in observed}
+    spatial_hours = _spatial_snapshot_hours(
+        sorted({canonical_hour(t) for t in ticks} & recordable), cfg)
     reference = float(initial_state['reference_weight']) if initial_state is not None else _reference_weight(cfg)
     runtime_states = {}
     baseline, states, logs = _perform(cfg, ticks, observed, reference,
                                      capture_states=True, runtime_states=runtime_states,
+                                     spatial_hours=spatial_hours,
                                      initial_state=initial_state, cancel_event=cancel_event)
+    spatial_history = []
+    for row in baseline:
+        profile = row.pop('spatial_profile', None)
+        if profile is not None:
+            spatial_history.append({'hour': row['hour'], 'profile': profile})
     final_operating=runtime_states[baseline[-1]['hour']]
     old_plans=initial_state.get('consumed_plans',{}) if initial_state is not None else {}
-    consumed={key:old_plans.get(key,[])+[r for r in cfg.get(key,[]) if 0<=float(r['hour'])<=total]
+    consumed={key:old_plans.get(key,[])+[r for r in cfg.get(key,[]) if 0<=_at_hour(r)<=total]
               for key in PLAN_KEYS}
-    final_state=dict(cohorts=states[baseline[-1]['hour']], material_state=final_operating['_material_state'],
+    settings = _end_settings(final_operating)
+    if final_operating.get('throughput_schedule'):
+        settings.update(throughput_mode='Измеренная подача, т/ч',
+                        fresh_feed_tph=baseline[-1]['fresh_feed_tph'])
+    final_state=dict(settings=settings, cohorts=states[baseline[-1]['hour']], material_state=final_operating['_material_state'],
                      wear_cumulative_t=baseline[-1]['wear_cumulative_t'],production_t=baseline[-1]['production_t'],
                      reference_weight=reference,consumed_plans=consumed,
                      cement_state=_cement_at(final_operating, baseline[-1]['hour']))
@@ -727,6 +818,7 @@ def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
     result = {'hours': total, 'days': int(cfg.get('simulation_days', 5)),
               'hours_per_day': float(cfg.get('simulation_hours_per_day', 8.)),
               'profile': profile_name(cfg), 'baseline': baseline,
+              'spatial_history': spatial_history,
               'optimized': None, 'action': None, 'actions': [],
               'search_requested': optimize,
               'first_bad': bad, 'evaluated': 0, 'parallel_workers': 1,
@@ -751,7 +843,7 @@ def simulate_operation_timeline(cfg: dict, *, optimize: bool = True,
            for cand in _candidates(snap[0], snap[1], when)]
     candidates = _grouped_candidate_subset(raw, max(1, candidate_limit))
     available = os.cpu_count() or 1
-    wanted = max(1, min(max_workers or max(1, available-1), 8, available,
+    wanted = max(1, min(max_workers or max(1, available-1), 4, max(1, available-2),
                         max(1, len(candidates)))) if parallel else 1
     best = None
     evaluated = 0

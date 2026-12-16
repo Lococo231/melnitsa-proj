@@ -9,9 +9,13 @@ import io
 import math
 
 REQUIRED=["period","production_t","start_media_t","reload_t","end_media_t","removed_media_t"]
+MAX_HISTORY_FILE_BYTES = 32 * 1024 * 1024
+MAX_HISTORY_ROWS = 100_000
 
 
 def parse_history_csv(data:bytes)->list[dict]:
+    if len(data) > MAX_HISTORY_FILE_BYTES:
+        raise ValueError('Файл истории CSV превышает ограничение 32 МБ.')
     try:
         content=data.decode("utf-8-sig")
     except UnicodeError:
@@ -23,6 +27,8 @@ def parse_history_csv(data:bytes)->list[dict]:
         raise ValueError("Для CSV нужны поля: "+", ".join(REQUIRED))
     rows=[]
     for n,rr in enumerate(rdr,2):
+        if len(rows) >= MAX_HISTORY_ROWS:
+            raise ValueError('В CSV истории больше 100 000 периодов.')
         row={"period":str(rr["period"])}
         for k in REQUIRED[1:]:
             try:row[k]=float(str(rr[k]).replace(",","."))
@@ -49,9 +55,3 @@ def summarize_history(rows:list[dict])->dict:
         raise ValueError("Суммарный выпуск и износ должны быть конечными")
     return {"periods":len(rows),"production_t":product,"wear_t":lost,"gmcr_g_t":rate,
             "min_g_t":min(x["gmcr_g_t"] for x in rows),"max_g_t":max(x["gmcr_g_t"] for x in rows)}
-
-
-DEMO_CSV=("period,production_t,start_media_t,reload_t,end_media_t,removed_media_t\n"
-          "Смена 01,864,195,0,194.92,0\n"
-          "Смена 02,860,194.92,0.5,195.34,0\n"
-          "Смена 03,870,195.34,0,195.25,0\n")

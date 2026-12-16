@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import Qt, QSignalBlocker
-from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QGridLayout,
     QGroupBox, QHBoxLayout, QLabel, QPushButton, QSlider, QTableWidget,
     QVBoxLayout, QWidget, QMessageBox, QDialog)
@@ -71,11 +70,11 @@ def show_help_dialog(parent, title: str, message: str, section=None):
     label = FormulaPanel(title=title, description=message, section=section)
     layout.addWidget(label)
     buttons = QHBoxLayout()
+    layout.addLayout(buttons)
     buttons.addStretch(1)
     close = QPushButton('Закрыть')
     close.clicked.connect(dialog.accept)
     buttons.addWidget(close)
-    layout.addLayout(buttons)
     dialog.exec()
 
 
@@ -357,11 +356,7 @@ def install(MillWindow):
         form.addRow(note)
         ol.insertWidget(0, choose)
         cards = ol.itemAt(1).layout()
-        card = QGroupBox('R0,045 на выходе, %')
-        metric_lay = QVBoxLayout(card)
-        self.metric_r0045 = QLabel('—')
-        self.metric_r0045.setFont(QFont('', 15, QFont.Weight.Bold))
-        metric_lay.addWidget(self.metric_r0045)
+        card, self.metric_r0045 = self._metric_card('r0045')
         cards.addWidget(card, 1, 2)
         self.metrics.append(self.metric_r0045)
         self.optimization_note = QLabel('Рекомендация по массе появится при открытии вкладки')
@@ -400,13 +395,12 @@ def install(MillWindow):
     def load(self, cfg, calculate=False):
         with QSignalBlocker(self.cement_profile):
             self.cement_profile.setCurrentText(profile_name(cfg))
-        with QSignalBlocker(self.target_product):
-            base = cfg.get('target_product_tph')
-            if base is None:
-                mode = cfg.get('throughput_mode')
-                base = (float(cfg.get('measured_total_t', 0)) / max(float(cfg.get('measured_hours', 1)), 1e-9)
-                        if mode == 'Масса / время' else float(cfg.get('fresh_feed_tph', 0)))
-            self.target_product.setValue(float(base))
+        base = cfg.get('target_product_tph')
+        if base is None:
+            mode = cfg.get('throughput_mode')
+            base = (float(cfg.get('measured_total_t', 0)) / max(float(cfg.get('measured_hours', 1)), 1e-9)
+                    if mode == 'Масса / время' else float(cfg.get('fresh_feed_tph', 0)))
+        self.target_product.setValue(float(base))
         load_orig(self, cfg, calculate=calculate)
 
     def draw_results(self, cfg, run, quality, recommendation):
@@ -439,7 +433,13 @@ def install(MillWindow):
         else:
             title = '✓ Заданные цели соблюдены' if passed else '✕ Выход за технологические цели'
         self.quality_status.setText(title + '\n' + ' · '.join(check_values))
-        self.quality_status.setText(self.quality_status.text()+f"\nЗаданная подача: {quality['requested_product_tph']:.2f} т/ч; расчётный выпуск: {quality['product_tph']:.2f} т/ч; засорение: {100*quality['clog_fraction']:.1f}%; запас материала: {quality['material_hold_t']:.2f} т."+('' if quality['quality_available'] else '\nНет выпуска: показатели качества не определены.'))
+        clog = (f"расчётное засорение перегородки: {100*quality['clog_fraction']:.1f}%"
+                if len(quality['chambers']) > 1 else 'перегородка: не применяется')
+        self.quality_status.setText(
+            self.quality_status.text()+f"\nЗаданная подача: {quality['requested_product_tph']:.2f} т/ч; "
+            f"расчётный выпуск: {quality['product_tph']:.2f} т/ч; {clog}; "
+            f"запас материала: {quality['material_hold_t']:.2f} т."
+            +('' if quality['quality_available'] else '\nНет выпуска: показатели качества не определены.'))
         self.quality_status.setStyleSheet('color:#88e4c7' if passed else 'color:#ff7878')
         op_wi = quality.get('operating_wi_kwh_t')
         self.derived_metrics['f80_um'].setText(f"{quality['f80_um']:.0f}")

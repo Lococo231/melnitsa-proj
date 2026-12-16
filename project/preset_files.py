@@ -12,6 +12,16 @@ from production_planning import profile_name
 from ui_data import (FIELDS, MEDIA_FIELDS, RELOAD_FIELDS, THROUGHPUT_FIELDS,
                      is_valid_input, row_from_cells, simulation_period)
 
+MAX_JSON_IMPORT_BYTES = 1024 * 1024
+
+
+def read_json_document(path: Path):
+    with path.open('rb') as source:
+        data = source.read(MAX_JSON_IMPORT_BYTES + 1)
+    if len(data) > MAX_JSON_IMPORT_BYTES:
+        raise ValueError('JSON-файл превышает ограничение 1 МБ.')
+    return json.loads(data.decode('utf-8-sig'))
+
 
 def check_json_strings(value):
     if isinstance(value, str):
@@ -55,16 +65,13 @@ def validate_preset(config):
         target = config.get('target_product_tph')
         if target is not None and not math.isfinite(float(target)):
             raise ValueError('Минимальный выпуск должен быть конечным числом.')
-        for key in ('grindability', 'feed_bulk_density'):
-            if not isinstance(config[key], (int, float)):
-                raise ValueError(f'Параметр {key} должен быть числом.')
     except (AttributeError, KeyError, TypeError, OverflowError) as exc:
         raise ValueError('Некорректная структура параметров пресета.') from exc
     return text
 
 
 def read_preset(path: Path):
-    config = json.loads(path.read_text(encoding='utf-8-sig'))
+    config = read_json_document(path)
     validate_preset(config)
     return config
 

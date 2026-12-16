@@ -12,6 +12,8 @@ from copy import deepcopy
 
 from model import CLASSES, MATERIALS, throughput_at, validate
 
+MAX_CLINKER_CSV_BYTES = 1024 * 1024
+
 FIELDS = {
     'Подача и клинкер': [
         ('throughput_mode', 'Способ определения производительности', 'mode'),
@@ -52,6 +54,12 @@ SIMULATION_HOURS_DECIMALS = 1
 def is_valid_input(config: dict, *, check_schedule_horizon: bool = True) -> bool:
     if not isinstance(config, dict):
         raise ValueError('Ожидается JSON-объект параметров мельницы')
+    for key, label in (('grindability', 'Размолоспособность'),
+                       ('feed_bulk_density', 'Насыпная плотность'),
+                       ('abrasion_factor', 'Абразивность')):
+        value = config.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f'{label} должна быть конечным положительным числом.')
     validate(config, check_schedule_horizon=check_schedule_horizon)
     return True
 
@@ -124,6 +132,8 @@ def row_from_cells(kind: str, values: dict, existing: dict | None = None) -> dic
 
 
 def clinker_from_csv(data: bytes | str) -> list[float]:
+    if len(data) > MAX_CLINKER_CSV_BYTES:
+        raise ValueError('CSV-файл грансостава превышает ограничение 1 МБ.')
     content = data.decode('utf-8-sig') if isinstance(data, bytes) else data
     try:
         dialect = csv.Sniffer().sniff(content[:2048], delimiters=',;\t')

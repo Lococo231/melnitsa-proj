@@ -66,6 +66,8 @@ try {
         '--hidden-import', 'PySide6.QtGui',
         '--hidden-import', 'PySide6.QtCore'
     )
+    $PyInstallerArgs += @('--add-data', "$(Join-Path $Root 'compose.yaml');.")
+    $PyInstallerArgs += @('--add-data', "$(Join-Path $Root 'scripts\init_postgres.sql');scripts")
     if ($Mode -eq 'OneFile') {
         $PyInstallerArgs += '--onefile'
     } else {

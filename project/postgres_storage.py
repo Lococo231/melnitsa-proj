@@ -159,10 +159,12 @@ class PostgresStorage:
     def _connect(self):
         target = self._target()
         loopback = ('127.0.0.1', '::1', 'localhost')
-        local = target['host'].lower() in loopback and (not target['hostaddr'] or target['hostaddr'] in loopback)
-        security = {} if local else {'sslmode': 'verify-full', 'gssencmode': 'disable'}
+        if (target['host'].lower() not in loopback
+                or target['hostaddr'] and target['hostaddr'] not in loopback):
+            raise ValueError('Приложение подключается только к локальной базе PostgreSQL. '
+                             'Для второго компьютера используйте файл дампа.')
         with _TimedConnection.connect(self.dsn, port=target['port'], connect_timeout=3,
-                                      application_name='melnitsa', **security) as conn:
+                                      application_name='melnitsa') as conn:
             conn.execute("SET statement_timeout = '15s'")
             conn.execute("SET lock_timeout = '3s'")
             if not self._initialized:
@@ -357,9 +359,9 @@ class PostgresStorage:
     def _target(self):
         params = conninfo_to_dict(self.dsn)
         if params.get('service') or os.getenv('PGSERVICE'):
-            raise ValueError('Укажите адрес базы напрямую в MELNITSA_DATABASE_URL.')
+            raise ValueError('Для PostgreSQL укажите адрес локальной базы напрямую, без service/PGSERVICE.')
         if not all(params.get(key) for key in ('host', 'dbname', 'user')):
-            raise ValueError('В MELNITSA_DATABASE_URL нужны адрес сервера, база и пользователь.')
+            raise ValueError('Для подключения нужны адрес базы, имя базы и пользователь.')
         return {key: params[key] for key in ('host', 'dbname', 'user')} | {
             'port': params.get('port') or '5432',
             'hostaddr': params.get('hostaddr') or os.getenv('PGHOSTADDR'),
@@ -369,6 +371,9 @@ class PostgresStorage:
         # Пароль может смениться, а очередь должна остаться у той же базы.
         key = sha256(json.dumps(self._target(), sort_keys=True).encode()).hexdigest()
         return self.pending_root / key
+
+    def pending_journal_count(self):
+        return sum(1 for _ in self._outbox().glob('*.json'))
 
     def stage_journal(self, record):
         data = _journal_values(record)

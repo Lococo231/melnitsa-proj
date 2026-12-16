@@ -119,21 +119,21 @@ class PreviewController(QObject):
             return
         try:
             from model import validate
-            from operation_timeline import continuation_config
+            from operation_timeline import continue_segment
             cfg = w.collect_config(check_schedule_horizon=False)
             if not w.database.restore_history(cfg):
                 return
             continuing = bool(w._sim_segments and w._segment_continue.isChecked())
             if continuing:
                 last = w._sim_segments[-1]
-                prepared = continuation_config(cfg, last['result'], last['snapshot'])
+                prepared = continue_segment(cfg, last)
                 validate(prepared)
                 cfg['_preview_state'] = prepared['_continuation']
             else:
                 validate(cfg)
         except Exception as exc:
             w.statusBar().showMessage('Проверьте ввод: ' + str(exc))
-            w._workspace_overview_hint.setText(str(exc))
+            self._show_error(str(exc))
             w.sim_status.setText(str(exc))
             return
         self.prepared_version = self.version
@@ -164,11 +164,16 @@ class PreviewController(QObject):
             w.quality_data = quality
             w._set_lab(cfg)
             w._preview_payload_version = version
+            w._current_tabs.setEnabled(True)
             w._draw_results(cfg, run, quality, reco)
             w.statusBar().showMessage(
                 'Текущее состояние рассчитано в фоновом процессе' if value['parallel']
                 else 'Текущее состояние рассчитано')
         self._dispatch()
+
+    def _show_error(self, message):
+        self.window._workspace_overview_hint.setText(message + ' Показатели неактуальны.')
+        self.window._current_tabs.setEnabled(False)
 
     @Slot(int, str)
     def _failed(self, version, error):
@@ -176,6 +181,7 @@ class PreviewController(QObject):
             return
         self.running = False
         if version == self.version:
+            self._show_error(error)
             self.window.statusBar().showMessage('Ошибка текущего расчёта: ' + error, 12000)
         self._dispatch()
 

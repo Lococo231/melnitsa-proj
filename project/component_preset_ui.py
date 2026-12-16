@@ -39,6 +39,7 @@ class SheetPresetDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(_label(source))
         form = QFormLayout()
+        layout.addLayout(form)
         self.name = QLineEdit(name)
         form.addRow('Имя пресета', self.name)
         self.mode = QComboBox()
@@ -64,6 +65,7 @@ class SheetPresetDialog(QDialog):
             self.second.setPlaceholderText('Например Q38:V39')
             if address:
                 selected = QHBoxLayout()
+                form.addRow(selected)
                 selected.addWidget(_label(f'Выделено {address}'))
                 selected_bounds = excel_range_bounds(address)
 
@@ -80,12 +82,10 @@ class SheetPresetDialog(QDialog):
                     assign = QPushButton(f'В камеру {number}')
                     assign.clicked.connect(lambda _, edit=field, opposite=other: assign_range(edit, opposite))
                     selected.addWidget(assign)
-                form.addRow(selected)
             form.addRow('Камера 1', self.first)
             form.addRow('Камера 2', self.second)
         form.addRow('Запись в листе', self.mode)
         form.addRow(self.units)
-        layout.addLayout(form)
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
         layout.addWidget(self.preview, 1)

@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox
 from model import CLASSES, DEFAULT_CEMENT_TRANSITION_H, MAX_CEMENT_TRANSITION_H, cement_transition_hours
 from production_planning import PROFILES
 from shift_simulation import operation_day
-from operation_timeline import PLAN_KEYS, continuation_config, simulate_operation_timeline, simulation_cancel_event
+from operation_timeline import PLAN_KEYS, continue_segment, simulate_operation_timeline, simulation_cancel_event
 from production_ui import _attach_slider, _attach_help, show_help_dialog
 from simulation_view import SimulationView
 from ui_data import (SIMULATION_DAYS, SIMULATION_HOURS, SIMULATION_HOURS_DECIMALS,
@@ -207,11 +207,11 @@ def install(MillWindow):
         self.feed_total = QLabel('Сумма: 100%')
         feed_layout.addWidget(self.feed_total)
         row=QHBoxLayout()
+        feed_layout.addLayout(row)
         b=QPushButton('Нормировать до 100%')
         b.clicked.connect(self._normalize_feed)
         row.addWidget(b)
         row.addStretch(1)
-        feed_layout.addLayout(row)
         feed_layout.addStretch(1)
         # Восстановить импорт CSV из предыдущего меню.
         file_menu = next((action.menu() for action in self.menuBar().actions()
@@ -355,19 +355,20 @@ def install(MillWindow):
         days,hours=simulation_period(cfg)
         cfg['horizon_h'] = days * hours
         is_valid_input(cfg)
-        with QSignalBlocker(self.sim_days),QSignalBlocker(self.sim_hours),QSignalBlocker(self.cement_transition):
+        # Сигналы синхронизируют ползунки и границы плана. Расчёт блокирует _loading.
+        self._loading = True
+        try:
             self.sim_days.setValue(days)
             self.sim_hours.setValue(hours)
             self.cement_transition.setValue(cement_transition_hours(cfg))
-        self._set_feed_fractions(cfg['feed_fraction'])
-        # Должно совпадать с горизонтом, иначе calculate/collect разойдутся.
-        cfg['horizon_h']=self.sim_days.value()*self.sim_hours.value()
-        self._sim_dirty=True
-        self._sim_auto_pending=True
-        self._sim_result=None
-        self.sim_apply.setEnabled(False)
-        self.sim_record.setEnabled(False)
-        try:
+            self._set_feed_fractions(cfg['feed_fraction'])
+            # Должно совпадать с горизонтом, иначе calculate/collect разойдутся.
+            cfg['horizon_h']=self.sim_days.value()*self.sim_hours.value()
+            self._sim_dirty=True
+            self._sim_auto_pending=True
+            self._sim_result=None
+            self.sim_apply.setEnabled(False)
+            self.sim_record.setEnabled(False)
             previous_load(self,cfg,calculate=calculate)
         finally:
             self._loading = False
@@ -408,7 +409,7 @@ def install(MillWindow):
             snapshot=deepcopy(cfg)
             if continuing:
                 last=segments[-1]
-                cfg=continuation_config(cfg,last['result'],last['snapshot'])
+                cfg=continue_segment(cfg,last)
         except Exception as exc:
             self.sim_status.setStyleSheet('color:#ff8585')
             self.sim_status.setText('Проверьте ввод. '+str(exc))

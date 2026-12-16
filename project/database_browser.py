@@ -113,6 +113,7 @@ class DatabaseBrowser(QDialog):
 
         layout = QVBoxLayout(self)
         filters = QHBoxLayout()
+        layout.addLayout(filters)
         self.category = QComboBox()
         self.category.addItem('Все записи', '')
         for key, title in KINDS.items():
@@ -126,10 +127,12 @@ class DatabaseBrowser(QDialog):
         refresh = QPushButton('Обновить')
         refresh.clicked.connect(self.refresh)
         filters.addWidget(refresh)
+        start_database = QPushButton('Запустить PostgreSQL…')
+        start_database.clicked.connect(database.start_local_postgres)
+        filters.addWidget(start_database)
         import_button = QPushButton('Импорт книг…')
         import_button.clicked.connect(database.import_workbooks)
         filters.addWidget(import_button)
-        layout.addLayout(filters)
         self.catalog_status = QLabel()
         self.catalog_status.setTextFormat(Qt.TextFormat.PlainText)
         self.catalog_status.setWordWrap(True)

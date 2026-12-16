@@ -101,6 +101,27 @@ def _quality_value(quality, key):
     return quality[key] if quality['quality_available'] else None
 
 
+def export_forecast(cfg: dict, result: dict) -> bytes:
+    """Выгрузить показанную траекторию, не запуская новый расчёт или поиск."""
+    from simulation_journal import history_rows
+
+    output = BytesIO()
+    with xlsxwriter.Workbook(output, {"in_memory": True}) as workbook:
+        report = Report(workbook)
+        first, last = result['baseline'][0], result['baseline'][-1]
+        report.sheet('Сводка', [{
+            'Сценарий': 'Текущий прогноз отрезка',
+            'Мельница': cfg['mills'][0]['name'],
+            'Наработка отрезка, ч': result['hours'],
+            'Марка в начале': first['profile'], 'Марка в конце': last['profile'],
+            'Выпуск за отрезок, т': last['production_t'] - first['production_t'],
+            'Износ за отрезок, т': last['wear_cumulative_t'] - first['wear_cumulative_t'],
+        }])
+        _write_shift_sheets(report, cfg, None, result=result)
+        report.sheet('Показатели', history_rows(result))
+    return output.getvalue()
+
+
 def export_excel(cfg: dict, run: dict, *, cancel_event=None) -> bytes:
     """Готовый .xlsx как bytes; подходит для st.download_button и Python CLI."""
     output = BytesIO()
@@ -117,7 +138,7 @@ def export_excel(cfg: dict, run: dict, *, cancel_event=None) -> bytes:
 
         summary = wb.add_worksheet("Сводка")
         summary.hide_gridlines(2)
-        summary.merge_range("A1:F1", "ЦЕМЕНТНАЯ МЕЛЬНИЦА | ОТЧЁТ", report.title)
+        summary.merge_range("A1:F1", "Цементная мельница · Отдельный расчёт от начальной загрузки", report.title)
         summary.set_row(0, 35)
         summary.write_row("A3", ["Параметр", "Значение", "Пояснение / происхождение"], report.header)
         summary.set_row(2, 30)
@@ -354,7 +375,7 @@ def _write_production_sheets(wb, report, cfg, run, final_quality, cancel_event):
     ws.write(7 + len(samples), 0, 'Проверка проводится по расчётным значениям, а не по протоколу физиспытаний.')
 
 
-def _write_shift_sheets(report, cfg, cancel_event):
+def _write_shift_sheets(report, cfg, cancel_event, *, result=None):
     # Старые конфигурации до внедрения смен не содержат календаря работы.
     # Не подменяем его вымышленными днями и не обрезаем производственный график Q(t).
     if 'simulation_days' not in cfg or 'simulation_hours_per_day' not in cfg:
@@ -369,7 +390,8 @@ def _write_shift_sheets(report, cfg, cancel_event):
             for key,bound in PROFILES[profile].items()
         ] or [{'Профиль':profile,'Показатель':'Нет ограничений'}])
         return
-    result=simulate_operation_timeline(cfg, optimize=True, observations=85, cancel_event=cancel_event)
+    if result is None:
+        result=simulate_operation_timeline(cfg, optimize=True, observations=85, cancel_event=cancel_event)
     baseline=result['baseline']
     improved={round(row['hour'],8):row for row in (result.get('optimized') or [])}
     rows=[]
