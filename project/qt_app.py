@@ -42,7 +42,7 @@ from ui_data import (
 
 MAX_HISTORY_PREVIEW_ROWS = 2000
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
 PALETTE = ['#66cbe1', '#e9ad73', '#95d6ad', '#d4a4ef', '#e5d46f',
            '#9bbbef', '#e2a2b8', '#8de0d6', '#a5cad9']
 BG = '#0e1b29'
@@ -506,7 +506,12 @@ class MillWindow(QMainWindow):
         self.resize(1450, 900)
         self.setMinimumSize(QSize(790, 580))
         self.setStyleSheet(STYLE)
-        self.config_data = default_config()
+        try:
+            self.config_data = read_preset(ROOT / 'database' / 'demo-cem-i-42-5n.json')
+            self._startup_notice = 'Демонстрационные данные ЦЕМ I 42,5Н · домол.'
+        except (OSError, ValueError):
+            self.config_data = default_config()
+            self._startup_notice = 'Демопресет недоступен. Загружены базовые параметры мельницы.'
         self.config_data.setdefault('throughput_schedule', [])
         self.run_data = None
         self.quality_data = None
@@ -934,7 +939,8 @@ class MillWindow(QMainWindow):
             table.setRowCount(len(rows))
             for i, data in enumerate(rows):
                 for col, (key, _) in enumerate(self.fields[kind]):
-                    table.setItem(i, col, QTableWidgetItem(str(data.get(key, ''))))
+                    value = data.get(key, 1.0 if key == 'aspect' else '')
+                    table.setItem(i, col, QTableWidgetItem(str(value)))
 
     def _table_rows(self, kind, *, exclude_chambers=()):
         table = self.tables[kind]

@@ -68,6 +68,7 @@ try {
     )
     $PyInstallerArgs += @('--add-data', "$(Join-Path $Root 'compose.yaml');.")
     $PyInstallerArgs += @('--add-data', "$(Join-Path $Root 'scripts\init_postgres.sql');scripts")
+    $PyInstallerArgs += @('--add-data', "$(Join-Path $Root 'database\demo-cem-i-42-5n.json');database")
     if ($Mode -eq 'OneFile') {
         $PyInstallerArgs += '--onefile'
     } else {

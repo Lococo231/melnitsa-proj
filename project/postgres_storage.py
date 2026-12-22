@@ -266,19 +266,22 @@ class PostgresStorage:
                 WHERE series_id = %s ORDER BY segment_no
             ''', (series_id,))]
 
-    def latest_series(self, mill):
+    def latest_series(self, mill: str | None = None):
+        """Последняя записанная серия во всём журнале или для выбранной мельницы."""
         with self._connect() as conn:
             rows = conn.execute('''
                 SELECT series_id, segment FROM melnitsa.simulation_segments
                 WHERE series_id = (
-                    SELECT series_id FROM melnitsa.simulation_segments WHERE mill = %s
+                    SELECT series_id FROM melnitsa.simulation_segments
+                    WHERE %(mill)s::text IS NULL OR mill = %(mill)s
                     ORDER BY coalesce(segment->>'recorded_at',
                         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) DESC,
                         created_at DESC, segment_no DESC
                     LIMIT 1
                 ) ORDER BY segment_no
-            ''', (mill,)).fetchall()
+            ''', {'mill': mill}).fetchall()
         return (rows[0][0], [segment for _, segment in rows]) if rows else None
+
     def series_summary(self, series_id):
         with self._connect() as conn:
             return conn.execute('''

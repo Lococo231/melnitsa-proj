@@ -302,9 +302,7 @@ class DatabaseUi(QObject):
                 self.window.statusBar().showMessage(message or 'Подключение к PostgreSQL проверено.', 12000)
                 self._refresh_browser_if_open()
                 if self._history_error is not None:
-                    self._discard_history_lookup()
-                    if not self.window._live_controller.timer.isActive():
-                        self.window._live_controller.submit()
+                    self._retry_history()
             self.retry_journals()
 
         try:
@@ -695,6 +693,16 @@ class DatabaseUi(QObject):
         if self._history_request is not None:
             self._history_request.set()
         self._history_request = self._history_mill = self._history_result = self._history_error = None
+        self._history_version = -1
+
+    def _retry_history(self):
+        # Повтор подключения отменяет автономный прогноз, но сам по себе не меняет ввод.
+        w = self.window
+        startup = w._live_controller.version == w._startup_version
+        self._discard_history_lookup()
+        w.schedule()
+        if startup:
+            w._startup_version = w._live_controller.version
 
     def restore_history(self, config):
         """Вернуть False, пока первая загрузка серии для мельницы ещё выполняется."""
@@ -702,6 +710,7 @@ class DatabaseUi(QObject):
         mill = config['mills'][0]['name']
         if not w._segment_continue.isChecked():
             self._discard_history_lookup()
+            w._history_notice = ''
             return True
         if w._sim_segments and w._sim_segments[-1]['snapshot']['mills'][0]['name'] == mill:
             if self._history_mill != mill:
@@ -711,12 +720,16 @@ class DatabaseUi(QObject):
             w._workspace_overview_hint.setText('Сохраняется предыдущий отрезок…')
             return False
         version = w._live_controller.version
-        if self._history_mill != mill or (self._history_error is not None and version != self._history_version):
+        # До первого изменения полей приоритет у последней записи любой мельницы.
+        startup = version == w._startup_version
+        lookup_mill = None if startup else mill
+        if (self._history_version < 0 or self._history_mill != lookup_mill
+                or self._history_error is not None and version != self._history_version):
             self._discard_history_lookup()
-            self._history_mill = mill
+            self._history_mill = lookup_mill
             self._history_version = version
             request = self._history_request = Event()
-            w._workspace_overview_hint.setText('Читается журнал выбранной мельницы…')
+            w._workspace_overview_hint.setText('Читается журнал симуляций…')
 
             def read():
                 def cancelled():
@@ -727,7 +740,7 @@ class DatabaseUi(QObject):
                 _, errors = self.storage.flush_journals(cancelled)
                 if cancelled():
                     return None
-                found = self.storage.latest_series(mill)
+                found = self.storage.latest_series(lookup_mill)
                 if cancelled():
                     return None
                 if found is None:
@@ -754,24 +767,35 @@ class DatabaseUi(QObject):
         if self._history_result is None:
             if w._sim_segments:
                 set_current_series(w, None, [], None)
+            if startup:
+                w._history_notice = w._startup_notice
             if self._history_error is not None:
-                w._history_notice = 'Не удалось прочитать предыдущую серию из PostgreSQL.'
+                w._history_notice = ('Не удалось прочитать предыдущую серию из PostgreSQL. '
+                                     + w._history_notice).strip()
             return True
+        if startup and any(table.state() == table.State.EditingState for table in w.tables.values()):
+            # itemChanged сработает только после подтверждения редактируемой ячейки.
+            w._workspace_overview_hint.setText('Завершите ввод в таблице для продолжения работы.')
+            w._live_controller.timer.start()
+            return False
         series_id, segments, combined = self._history_result
+        restored = next_segment_config(segments[-1])
+        if startup:
+            # Сверяем сохранённую серию с её уставками после загрузки в редактор.
+            w.load_config(restored, calculate=False)
+            w._chamber_draft.clear()
+            config.clear()
+            config.update(w.collect_config(check_schedule_horizon=False))
         compatible = True
         try:
-            restored = next_segment_config(segments[-1])
             check_continuation(config, restored)
         except ValueError:
             compatible = False
             w._history_notice = ('Начальные параметры отличаются от предыдущей серии. '
                                  'Её можно продолжить с сохранёнными параметрами через «Архив…».')
         set_current_series(w, series_id, segments, combined, continuing=compatible)
-        if compatible and version == w._startup_version:
-            # При медленном ответе БД не перезаписываем уже сделанные правки.
-            w.load_config(restored, calculate=False)
-            config.update(w.collect_config(check_schedule_horizon=False))
-            w._history_notice = 'Восстановлены параметры последнего отрезка и конечные уставки.'
+        if compatible and startup:
+            w._history_notice = f'Восстановлена последняя серия «{config["mills"][0]["name"]}» и её конечные уставки.'
         elif compatible and w._profile_explicit_mill != mill:
             grade = saved_cement_state(segments[-1])['profile']
             with QSignalBlocker(w.cement_profile):
@@ -853,7 +877,7 @@ class DatabaseUi(QObject):
             self._stage(record)
         self._send_journals(show_status=show_status)
         if show_status and self._history_error is not None:
-            self.window.schedule()
+            self._retry_history()
 
     def _stage(self, record):
         self._staging += 1

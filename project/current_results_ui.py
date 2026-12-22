@@ -581,6 +581,7 @@ def install(MillWindow,PlotPanel):
         current_root=QWidget()
         current_layout=QVBoxLayout(current_root)
         current_layout.setContentsMargins(2,2,2,2)
+        w._workspace_overview_hint.setTextFormat(Qt.TextFormat.PlainText)
         current_layout.addWidget(w._workspace_overview_hint)
         w._workspace_overview_hint.show()
         current_layout.addWidget(current,1)
