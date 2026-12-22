@@ -2,11 +2,11 @@
 import os
 from contextlib import ExitStack
 from hashlib import sha256
-from pathlib import Path
 import secrets
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -14,9 +14,9 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 
-# pg_restore может выполнять SQL. Автоматически доверяем только этому снимку.
-SNAPSHOT = 'melnitsa-20261216'
-DIGEST = 'e7f3b95289b82bb79713494b8a86255dc6c19cfd47e7cd24b58c07f5d2fb8cad'
+# pg_restore может выполнять SQL. Предлагаем восстановление только проверенного снимка.
+SNAPSHOT_SIZE = 626700
+DIGEST = 'dba779ff88d3c7234dac4c54c02d6cae49dea0dfcb67bd88d977b93fc96f2c64'
 
 
 def _run(args, stop, *, password=None, data=None, timeout=30):
@@ -65,27 +65,86 @@ def _run(args, stop, *, password=None, data=None, timeout=30):
         raise RuntimeError(f'Превышено время ожидания {args[0]}.')
 
 
-def _read_dump(folder, data_folder, stop):
-    plain = folder / f'{SNAPSHOT}.dump'
-    if plain.is_file():
-        data = plain.read_bytes()
+def _choose_dump(folder, confirm, stop):
+    """Проверяем именно те байты, которые попадут в pg_restore."""
+    found = False
+    for path in folder.glob('*.dump'):
+        if stop.is_set():
+            raise RuntimeError('Подготовка базы отменена.')
+        if path.is_symlink() or not path.is_file():
+            continue
+        found = True
+        if path.stat().st_size != SNAPSHOT_SIZE:
+            continue
+        with path.open('rb') as source:
+            data = source.read(SNAPSHOT_SIZE + 1)
+        if sha256(data).hexdigest() == DIGEST:
+            if confirm(path, ''):
+                return data
+            break
     else:
-        filename = f'{SNAPSHOT}.agekey'
-        key = next((p / filename for p in (Path.home(), data_folder, data_folder / 'release-backups')
-                    if (p / filename).is_file()), None)
-        if key is None:
-            raise RuntimeError(f'Скопируйте ключ {filename} в домашнюю папку и нажмите «Повторить».')
-        code, data = _run(['age', '-d', '-i', str(key), str(folder / f'{SNAPSHOT}.dump.age')], stop)
+        if confirm(None, 'Контрольная сумма дампа не совпала с проверенным снимком.'
+                   if found else 'В папке database нет дампа.'):
+            return None
+    raise RuntimeError('Создание базы отложено. Нажмите «Повторить», чтобы вернуться к выбору.')
+
+
+def _docker_volumes(docker, stop):
+    code, volumes = _run([*docker, 'volume', 'ls', '-q'], stop)
+    if code:
+        endpoint = docker[-1]
+        if endpoint == f"unix://{os.getenv('XDG_RUNTIME_DIR')}/docker.sock":
+            command = ['systemctl', '--user', 'start', 'docker.service']
+        elif endpoint in ('unix:///var/run/docker.sock', 'unix:///run/docker.sock') and sys.platform == 'linux':
+            command = ['systemctl', 'start', 'docker.service']
+        else:
+            command = ['docker', 'desktop', 'start']
+        _run(command, stop, timeout=90)
+        code, volumes = _run([*docker, 'volume', 'ls', '-q'], stop)
         if code:
-            raise RuntimeError('Не удалось расшифровать снимок. Проверьте ключ и файл .dump.age.')
-    if sha256(data).hexdigest() != DIGEST:
-        raise RuntimeError('Контрольная сумма снимка не совпала. Восстановите папку database из Git.')
-    return data
+            raise RuntimeError('Не удалось запустить Docker. Проверьте доступ командой docker info '
+                               'и нажмите «Повторить».')
+    return volumes.splitlines()
 
 
-def prepare_database(storage, root, folder, data_folder, stop):
-    """Выполняется первой задачей последовательной очереди БД, до чтения журнала."""
-    port = int(conninfo_to_dict(storage.dsn)['port'])
+class PasswordRequired(RuntimeError):
+    pass
+
+
+def _wait_for_schema(storage, stop, *, docker_only=False):
+    # Docker может опубликовать порт до готовности PostgreSQL.
+    deadline = time.monotonic() + 30
+    while not stop.is_set():
+        try:
+            return storage.schema_is_new(docker_only=docker_only)
+        except psycopg.OperationalError as error:
+            if error.sqlstate in ('28P01', '28000') or 'password' in str(error).lower():
+                raise PasswordRequired('Введите пароль существующей базы PostgreSQL.') from None
+            if time.monotonic() >= deadline:
+                raise
+            stop.wait(1)
+    raise RuntimeError('Подготовка базы отменена.')
+
+
+def _docker_commands(root, stop):
+    code, endpoint = _run(['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], stop)
+    if code or not endpoint.startswith((b'unix:///', b'npipe:////./pipe/')):
+        raise RuntimeError('Для запуска базы требуется локальный Docker.')
+    docker = ['docker', '--host', endpoint.decode().strip()]
+    return docker, [*docker, 'compose', '--project-name', 'melnitsa', '-f', str(root / 'compose.yaml')]
+
+
+def _check_port(compose, port, password, stop):
+    code, address = _run([*compose, 'port', 'postgres', '5432'], stop, password=password or 'unused')
+    if code or address.strip() != f'127.0.0.1:{port}'.encode():
+        raise RuntimeError(f'Не удалось подтвердить, что порт {port} принадлежит контейнеру мельницы.')
+
+
+def prepare_database(storage, root, folder, data_folder, stop, confirm, *, allow_start=True):
+    """До чтения журнала. None означает, что запуск отключён, а подключения пока нет."""
+    params = conninfo_to_dict(storage.dsn)
+    port = int(params['port'])
+    password = params.get('password')
     with socket.socket() as sock:
         sock.settimeout(4)
         try:
@@ -94,27 +153,28 @@ def prepare_database(storage, root, folder, data_folder, stop):
             running = False
         else:
             running = True
-    if running and not storage.schema_is_new(docker_only=True):
-        return ''
-
-    code, endpoint = _run(['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], stop)
-    if code or not endpoint.startswith((b'unix:///', b'npipe:////./pipe/')):
-        raise RuntimeError('Для запуска базы требуется локальный Docker.')
-    docker = ['docker', '--host', endpoint.decode().strip()]
-    compose = [*docker, 'compose', '--project-name', 'melnitsa', '-f', str(root / 'compose.yaml')]
-    password = conninfo_to_dict(storage.dsn).get('password')
-    dump = None
+    if not running and not allow_start:
+        return None
     if running:
-        code, services = _run([*compose, 'ps', '--services', '--status', 'running'], stop,
-                              password=password or 'unused')
-        if not code and b'postgres' not in services.splitlines():
-            return 'Подключение вне проекта Docker. Автозагрузка снимка пропущена.'
+        try:
+            if not _wait_for_schema(storage, stop, docker_only=True):
+                return ''
+        except PasswordRequired:
+            if not allow_start:
+                return None
+            # Не просим ввести пароль для постороннего сервера на том же порту.
+            _, compose = _docker_commands(root, stop)
+            _check_port(compose, port, None, stop)
+            raise
+
+    docker, compose = _docker_commands(root, stop)
+    new_volume = False
     if not running:
-        code, volumes = _run([*docker, 'volume', 'ls', '-q'], stop)
-        if code:
-            raise RuntimeError('Запустите Docker и нажмите «Повторить».')
-        if b'melnitsa_postgres_data' not in volumes.splitlines():
-            dump = _read_dump(folder, data_folder, stop)
+        if not all((root / p).is_file() for p in ('compose.yaml', 'scripts/init_postgres.sql')):
+            raise RuntimeError('Не найдены compose.yaml или scripts/init_postgres.sql. Проверьте папку проекта.')
+        new_volume = b'melnitsa_postgres_data' not in _docker_volumes(docker, stop)
+        if new_volume:
+            dump = _choose_dump(folder, confirm, stop)
             if not password:
                 data_folder.mkdir(parents=True, exist_ok=True)
                 path = data_folder / 'postgres-password'
@@ -123,35 +183,28 @@ def prepare_database(storage, root, folder, data_folder, stop):
                     f.write(password)
                 storage.dsn = make_conninfo(storage.dsn, password=password)
         if not password:
-            raise RuntimeError('Том PostgreSQL уже есть. Укажите его пароль через «Запустить PostgreSQL в Docker…».')
+            raise PasswordRequired('Том PostgreSQL уже есть. Введите пароль существующей базы.')
         code, _ = _run([*compose, 'up', '-d', '--no-recreate', 'postgres'], stop,
                        password=password, timeout=180)
         if code:
             raise RuntimeError('Не удалось запустить PostgreSQL. Проверьте Docker Compose и порт 5433.')
-        deadline = time.monotonic() + 30
-        while True:
-            if stop.is_set():
-                return ''
-            try:
-                if not storage.schema_is_new():
-                    return 'PostgreSQL запущен. Используется существующая база.'
-                break
-            except psycopg.OperationalError as error:
-                if error.sqlstate == '28P01' or time.monotonic() >= deadline:
-                    raise
-                stop.wait(1)
 
-    code, address = _run([*compose, 'port', 'postgres', '5432'], stop, password=password)
-    if code or address.strip() != f'127.0.0.1:{port}'.encode():
-        if running and not code and address.strip():
-            return 'Подключение вне проекта Docker. Автозагрузка снимка пропущена.'
-        raise RuntimeError('Не удалось подтвердить, что порт PostgreSQL принадлежит контейнеру мельницы.')
+    _check_port(compose, port, password, stop)
+    if not running and not _wait_for_schema(storage, stop):
+        return 'PostgreSQL запущен. Используется существующая база.'
+    if not new_volume:
+        dump = _choose_dump(folder, confirm, stop)
     if dump is None:
-        dump = _read_dump(folder, data_folder, stop)
+        storage.snapshot_pending = False
+        storage.catalog()
+        return 'PostgreSQL запущен без загрузки дампа.'
+    if not _wait_for_schema(storage, stop, docker_only=True):
+        return 'База уже заполнена. Восстановление пропущено.'
+    _check_port(compose, port, password, stop)
     code, _ = _run([*compose, 'exec', '-T', '-u', 'postgres', 'postgres', 'pg_restore',
                     '-U', 'melnitsa', '-d', 'melnitsa', '--schema=melnitsa', '--strict-names',
                     '--no-owner', '--no-acl', '--exit-on-error', '--single-transaction'],
-                   stop, password=password, data=dump, timeout=90)
+                   stop, password=password or 'unused', data=dump, timeout=90)
     if code or storage.schema_is_new():
         raise RuntimeError('Не удалось загрузить снимок PostgreSQL. Проверьте контейнер и нажмите «Повторить».')
     return 'База восстановлена из папки database. Можно продолжать работу.'

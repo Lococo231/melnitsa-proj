@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import os
-import secrets
 import sys
+from concurrent.futures import Future
 from uuid import uuid4
 from pathlib import Path
 from threading import Event
@@ -11,13 +11,13 @@ from hashlib import sha256
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
-from PySide6.QtCore import (QObject, QProcess, QProcessEnvironment, QRunnable, QSignalBlocker,
+from PySide6.QtCore import (QObject, QProcess, QProcessEnvironment, QRunnable, QSettings, QSignalBlocker,
                             QStandardPaths, QThreadPool, QTimer, Qt, Signal, Slot)
 from PySide6.QtWidgets import QFileDialog, QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton
 
 from component_preset_ui import apply_component
 from component_presets import TITLES
-from database_bootstrap import SNAPSHOT, prepare_database
+from database_bootstrap import PasswordRequired, prepare_database
 from database_browser import DatabaseBrowser
 from operation_timeline import check_continuation, next_segment_config, saved_cement_state
 from operator_export import atomic_output
@@ -110,9 +110,9 @@ def _local_database_password(resource_root, data_folder):
 def _save_local_database_password(data_folder, password):
     data_folder.mkdir(parents=True, exist_ok=True)
     path = data_folder / 'postgres-password'
-    path.write_text(password, encoding='utf-8')
-    if os.name != 'nt':
-        path.chmod(0o600)
+    with atomic_output(path) as temporary:
+        with open(temporary, 'x', encoding='utf-8', opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+            f.write(password)
 
 
 class _DatabaseTask(QRunnable):
@@ -133,6 +133,7 @@ class _DatabaseTask(QRunnable):
 
 class DatabaseUi(QObject):
     finished = Signal(object, object, object)
+    restore_requested = Signal(object, str, object)
 
     def __init__(self, window):
         super().__init__(window)
@@ -148,7 +149,6 @@ class DatabaseUi(QObject):
         password = _local_database_password(self.resource_root, folder)
         if password:
             self.storage.dsn = make_conninfo(self.storage.dsn, password=password)
-        self.local_db_process = None
         self.archive_process = None
         self.archive_temp_path = None
         self.archive_preparing = False
@@ -160,6 +160,7 @@ class DatabaseUi(QObject):
         self.stage_pool = QThreadPool(self)
         self.stage_pool.setMaxThreadCount(1)
         self.finished.connect(self._finished, Qt.ConnectionType.QueuedConnection)
+        self.restore_requested.connect(self._ask_restore, Qt.ConnectionType.QueuedConnection)
         self.closed = self.busy = False
         self._stop = Event()
         self._staging = 0
@@ -195,6 +196,11 @@ class DatabaseUi(QObject):
         journals.addAction('Импортировать книги ZIP, XLS и XLSX…', self.import_workbooks)
         journals.addAction('Повторить отправку журналов', lambda: self.retry_journals(show_status=True))
         journals.addSeparator()
+        self.settings = QSettings(str(folder / 'settings.ini'), QSettings.Format.IniFormat, self)
+        self.auto_start = journals.addAction('Запускать Docker с запуском программы')
+        self.auto_start.setCheckable(True)
+        self.auto_start.setChecked(self.settings.value('docker/autostart', True, type=bool))
+        self.auto_start.toggled.connect(self._save_auto_start)
         journals.addAction('Запустить PostgreSQL в Docker…', self.start_local_postgres)
         journals.addAction('Сохранить дамп базы PostgreSQL…', self.export_database_dump)
         journals.addAction('Восстановить базу из дампа…', self.restore_database_dump)
@@ -205,35 +211,94 @@ class DatabaseUi(QObject):
         self.setup_notice.clicked.connect(self._show_setup_error)
         window.statusBar().addPermanentWidget(self.setup_notice)
         self.setup_notice.hide()
-        if any((self.snapshot_folder / f'{SNAPSHOT}{s}').is_file() for s in ('.dump.age', '.dump')):
-            self._prepare_database()
+        self._prepare_database(allow_start=self.auto_start.isChecked())
+
+    def _save_auto_start(self, enabled):
+        self.settings.setValue('docker/autostart', enabled)
+        self.settings.sync()
+        if self.settings.status() != QSettings.Status.NoError:
+            with QSignalBlocker(self.auto_start):
+                self.auto_start.setChecked(not enabled)
+            self.settings.setValue('docker/autostart', not enabled)
+            state = 'выключен' if enabled else 'включён'
+            QMessageBox.warning(self.window, 'Настройки Docker',
+                                f'Не удалось сохранить настройку. Автозапуск остался {state}.')
+            return
+        message = ('При запуске программы будет запускаться PostgreSQL в Docker.' if enabled else
+                   'Автозапуск отключён. Уже работающая база останется доступна.')
+        self.window.statusBar().showMessage(message, 6000)
+
+    @Slot(object, str, object)
+    def _ask_restore(self, path, reason, answer):
+        if self.closed:
+            answer.set_result(False)
+            return
+        dialog = QMessageBox(self.window)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle('Локальная база не найдена')
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText('На этом компьютере нет базы данных мельницы.')
+        if path:
+            dialog.setInformativeText(f'Найден проверенный дамп в папке database — {path.name}.\n'
+                                      'Восстановить из него базу данных?')
+            label = 'Восстановить из дампа'
         else:
-            self.retry_journals()
+            dialog.setInformativeText(f'{reason}\nМожно создать пустую базу или отложить запуск '
+                                      'и поместить проверенный файл .dump в папку database.')
+            label = 'Создать пустую базу'
+        accept = dialog.addButton(label, QMessageBox.ButtonRole.AcceptRole)
+        later = dialog.addButton('Отложить', QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(later)
+        dialog.setEscapeButton(later)
+        dialog.exec()
+        answer.set_result(dialog.clickedButton() is accept)
+        if not self.closed and answer.result():
+            self.window.statusBar().showMessage('Подготавливается локальная база PostgreSQL…')
 
     def _show_setup_error(self):
         dialog = QMessageBox(QMessageBox.Icon.Warning, 'Подготовка PostgreSQL', self.setup_notice.toolTip(),
                              QMessageBox.StandardButton.Retry | QMessageBox.StandardButton.Close, self.window)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
         dialog.button(QMessageBox.StandardButton.Retry).setText('Повторить')
         dialog.button(QMessageBox.StandardButton.Close).setText('Закрыть')
         if dialog.exec() == QMessageBox.StandardButton.Retry:
-            if self.local_db_checking or self.local_db_process or self.archive_preparing or self.archive_process:
-                self.window.statusBar().showMessage('Дождитесь завершения текущей операции с базой.', 5000)
-            else:
-                self._prepare_database()
+            self.start_local_postgres()
 
-    def _prepare_database(self):
+    def start_local_postgres(self):
+        if self.restart_required:
+            self.window.statusBar().showMessage('База восстановлена. Перезапустите приложение.', 10000)
+            return
+        if self.local_db_checking or self.archive_preparing or self.archive_process:
+            self.window.statusBar().showMessage('Дождитесь завершения текущей операции с базой.', 5000)
+            return
+        self._prepare_database()
+
+    def _prepare_database(self, entered_password=None, *, allow_start=True):
         self.setup_notice.hide()
         self.local_db_checking = True
         self.storage.snapshot_pending = True
-        self.window.statusBar().showMessage('Проверяется локальная база. При первом запуске Docker может скачать PostgreSQL…')
+        if allow_start:
+            self.window.statusBar().showMessage('Проверяется локальная база. При первом запуске Docker может скачать PostgreSQL…')
 
         def prepared(message, error):
             self.local_db_checking = False
+            if isinstance(error, PasswordRequired):
+                entered, accepted = QInputDialog.getText(self.window, 'Пароль PostgreSQL', str(error),
+                                                         QLineEdit.EchoMode.Password)
+                if accepted and entered and not self.closed:
+                    self._prepare_database(entered)
+                    return
             if error is not None:
                 self.setup_notice.setToolTip(_error_message(error))
                 self.setup_notice.show()
                 self.window.statusBar().showMessage(_error_message(error), 30000)
-            else:
+            elif message is not None:
+                if entered_password:
+                    try:
+                        _save_local_database_password(self.data_folder, entered_password)
+                    except OSError as exc:
+                        QMessageBox.warning(self.window, 'Пароль PostgreSQL',
+                                            f'Подключение работает, но пароль не удалось сохранить: {exc}')
                 self.window.statusBar().showMessage(message or 'Подключение к PostgreSQL проверено.', 12000)
                 self._refresh_browser_if_open()
                 if self._history_error is not None:
@@ -249,16 +314,30 @@ class DatabaseUi(QObject):
             return
         storage, data_folder, stop = self.storage, self.data_folder, self._stop
         folder = self.snapshot_folder
+        request = self.restore_requested
+
+        def confirm(path, reason):
+            # Очередь БД ждёт решения до чтения журнала и первого CREATE TABLE.
+            answer = Future()
+            request.emit(path, reason, answer)
+            while not stop.is_set():
+                try:
+                    return answer.result(timeout=.2)
+                except TimeoutError:
+                    pass
+            return False
 
         def prepare():
-            message = prepare_database(storage, root, folder, data_folder, stop)
-            storage.snapshot_pending = False
+            if entered_password:
+                storage.dsn = make_conninfo(storage.dsn, password=entered_password)
+            message = prepare_database(storage, root, folder, data_folder, stop, confirm, allow_start=allow_start)
+            storage.snapshot_pending = message is None
             return message
 
         self._start(prepare, prepared)
 
     def _archive_block_reason(self, *, restoring=False):
-        if (self.busy or self.local_db_process is not None or self.local_db_checking
+        if (self.busy or self.local_db_checking
                 or self.archive_process is not None or self.archive_preparing):
             return 'Дождитесь завершения текущей операции с базой.'
         if self._staging or self._sending or self._unstaged:
@@ -468,132 +547,6 @@ class DatabaseUi(QObject):
 
         self._start_archive_process(['pg_restore', '--list'], validated,
                                     input_path=source, output_path=QProcess.nullDevice())
-
-    def start_local_postgres(self):
-        if self.local_db_process is not None or self.local_db_checking:
-            self.window.statusBar().showMessage('Запуск PostgreSQL уже выполняется.')
-            return
-        try:
-            resource_root = self._compose_root()
-        except OSError as error:
-            QMessageBox.warning(self.window, 'PostgreSQL',
-                                f'Не удалось подготовить Docker Compose: {error}')
-            return
-        compose_file = resource_root / 'compose.yaml'
-        init_script = resource_root / 'scripts' / 'init_postgres.sql'
-        if not compose_file.is_file() or not init_script.is_file():
-            QMessageBox.warning(self.window, 'PostgreSQL',
-                                'Не найдены compose.yaml или scripts/init_postgres.sql. '
-                                'Переустановите приложение или запустите его из папки проекта.')
-            return
-
-        password = _local_database_password(resource_root, self.data_folder)
-        persist_password = False
-        if not password:
-            entered, accepted = QInputDialog.getText(
-                self.window, 'Запуск PostgreSQL',
-                'Пароль пользователя базы. Для новой базы оставьте поле пустым — пароль будет создан автоматически:',
-                QLineEdit.EchoMode.Password)
-            if not accepted:
-                return
-            if entered and entered.strip():
-                password = entered
-                persist_password = True
-            else:
-                password = secrets.token_urlsafe(32)
-                try:
-                    _save_local_database_password(self.data_folder, password)
-                except OSError as error:
-                    QMessageBox.warning(self.window, 'PostgreSQL',
-                                        f'Не удалось сохранить пароль в каталоге данных приложения: {error}')
-                    return
-
-        self.storage.dsn = make_conninfo(self.storage.dsn, password=password)
-
-        process = QProcess(self)
-        process.setWorkingDirectory(str(resource_root))
-        process.setProgram('docker')
-        process.setArguments(['compose', '--project-name', 'melnitsa', '-f', str(compose_file), 'up', '-d'])
-        environment = QProcessEnvironment.systemEnvironment()
-        environment.insert('MELNITSA_POSTGRES_PASSWORD', password)
-        process.setProcessEnvironment(environment)
-        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-
-        def finish(code=1, exit_status=None):
-            if self.local_db_process is not process:
-                return
-            output = bytes(process.readAllStandardOutput()).decode('utf-8', errors='replace').strip()
-            self.local_db_process = None
-            process.deleteLater()
-            if code == 0 and exit_status == QProcess.ExitStatus.NormalExit:
-                self.local_db_checking = True
-                self._check_local_database_password(password, persist=persist_password)
-            else:
-                detail = output or process.errorString()
-                QMessageBox.warning(
-                    self.window, 'Не удалось запустить PostgreSQL',
-                    'Проверьте, что Docker запущен и команда Docker Compose доступна.\n\n' + detail)
-
-        process.finished.connect(finish)
-
-        def process_error(error):
-            if error == QProcess.ProcessError.FailedToStart:
-                finish()
-
-        process.errorOccurred.connect(process_error)
-        self.local_db_process = process
-        self.window.statusBar().showMessage('Запускается контейнер PostgreSQL…')
-        process.start()
-
-    def _check_local_database_password(self, password, *, persist, attempt=0):
-        if self.closed:
-            self.local_db_checking = False
-            return
-        self.window.statusBar().showMessage(f'Проверяется подключение к PostgreSQL… ({attempt + 1}/15)')
-
-        def checked(_catalog, error):
-            if error is None:
-                self.local_db_checking = False
-                if persist:
-                    try:
-                        _save_local_database_password(self.data_folder, password)
-                    except OSError as save_error:
-                        QMessageBox.warning(self.window, 'Пароль PostgreSQL',
-                                            f'Подключение работает, но пароль не удалось сохранить: {save_error}')
-                if self.storage.snapshot_pending:
-                    self._prepare_database()
-                    return
-                self.setup_notice.hide()
-                self.window.statusBar().showMessage('Контейнер PostgreSQL запущен, подключение проверено.', 10000)
-                self._retry_timer.start(3000)
-                QTimer.singleShot(3000, self._refresh_browser_if_open)
-                return
-            if getattr(error, 'sqlstate', None) == '28P01':
-                entered, accepted = QInputDialog.getText(
-                    self.window, 'Пароль PostgreSQL',
-                    'Контейнер запущен, но пароль не подошёл. Введите пароль существующей базы:',
-                    QLineEdit.EchoMode.Password)
-                if accepted and entered:
-                    self.storage.dsn = make_conninfo(self.storage.dsn, password=entered)
-                    self._check_local_database_password(entered, persist=True)
-                else:
-                    self.local_db_checking = False
-                    QMessageBox.warning(self.window, 'PostgreSQL',
-                                        'Контейнер запущен, но подключение приложения не подтверждено. '
-                                        'Повторите запуск и введите верный пароль.')
-                return
-            if attempt < 14:
-                QTimer.singleShot(2000, lambda: self._check_local_database_password(
-                    password, persist=persist, attempt=attempt + 1))
-                return
-            self.local_db_checking = False
-            QMessageBox.warning(self.window, 'PostgreSQL',
-                                'Контейнер запущен, но база не ответила за время ожидания. '
-                                'Проверьте журнал Docker и попробуйте обновить каталог позже.')
-
-        probe = self.storage.schema_is_new if self.storage.snapshot_pending else self.storage.catalog
-        if not self._start(probe, checked):
-            self.local_db_checking = False
 
     def _refresh_browser_if_open(self):
         if not self.closed and self.browser is not None and self.browser.isVisible():
@@ -1013,12 +966,6 @@ class DatabaseUi(QObject):
         self._stop.set()
         self._discard_history_lookup()
         self._retry_timer.stop()
-        local_process, self.local_db_process = self.local_db_process, None
-        if local_process is not None:
-            if local_process.state() != QProcess.ProcessState.NotRunning:
-                local_process.kill()
-                local_process.waitForFinished(3000)
-            local_process.deleteLater()
         process, self.archive_process = self.archive_process, None
         if process is not None:
             if process.state() != QProcess.ProcessState.NotRunning:

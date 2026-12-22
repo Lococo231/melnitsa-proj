@@ -590,6 +590,7 @@ class MillWindow(QMainWindow):
             self.file_menu.addMenu(export_menu)
         if database_action is not None:
             self.file_menu.addAction(database_action)
+            self.file_menu.addAction(self.database.auto_start)
         for action in extra_actions:
             self.file_menu.addAction(action)
         self.file_menu.addSeparator()

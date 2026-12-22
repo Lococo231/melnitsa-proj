@@ -164,14 +164,16 @@ class PostgresStorage:
                 or target['hostaddr'] and target['hostaddr'] not in loopback):
             raise ValueError('Приложение подключается только к локальной базе PostgreSQL. '
                              'Для второго компьютера используйте файл дампа.')
+        # На локальном порту может оказаться другой сервер. Не передаём ему пароль открытым текстом.
         with _TimedConnection.connect(self.dsn, port=target['port'], connect_timeout=3,
-                                      application_name='melnitsa') as conn:
+                                      application_name='melnitsa', require_auth='!password') as conn:
             conn.execute("SET statement_timeout = '15s'")
             conn.execute("SET lock_timeout = '3s'")
             if initialize and not self._initialized:
                 conn.execute("SELECT pg_advisory_xact_lock(hashtext('melnitsa.schema'))")
                 if self.snapshot_pending and self._empty_schema(conn):
-                    raise RuntimeError('Сначала завершите загрузку снимка базы из папки database.')
+                    raise RuntimeError('Схема пуста. Откройте «Файл → Журналы PostgreSQL → '
+                                       'Запустить PostgreSQL в Docker…» для выбора способа создания базы.')
                 conn.execute(SCHEMA)
             conn.commit()
             if initialize:
