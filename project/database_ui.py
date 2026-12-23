@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QFileDialog, QInputDialog, QLabel, QLineEdit, QMes
 
 from component_preset_ui import apply_component
 from component_presets import TITLES
-from database_bootstrap import PasswordRequired, prepare_database
+from database_bootstrap import PasswordRequired, is_embedded, prepare_database
 from database_browser import DatabaseBrowser
 from operation_timeline import check_continuation, next_segment_config, saved_cement_state
 from operator_export import atomic_output
@@ -205,8 +205,10 @@ class DatabaseUi(QObject):
         journals.addAction('Сохранить дамп базы PostgreSQL…', self.export_database_dump)
         journals.addAction('Восстановить базу из дампа…', self.restore_database_dump)
         window.menuBar().addAction('База данных…', lambda: self.open_browser())
-        self.snapshot_folder = (Path(sys.executable).parent if getattr(sys, 'frozen', False)
-                                else self.resource_root) / 'database'
+        self.snapshot_folder = self.resource_root / 'database'
+        if getattr(sys, 'frozen', False):
+            embedded = self.resource_root / 'embedded_database'
+            self.snapshot_folder = embedded if embedded.is_dir() else Path(sys.executable).parent / 'database'
         self.setup_notice = QPushButton('База не подключена…')
         self.setup_notice.clicked.connect(self._show_setup_error)
         window.statusBar().addPermanentWidget(self.setup_notice)
@@ -239,7 +241,8 @@ class DatabaseUi(QObject):
         dialog.setTextFormat(Qt.TextFormat.PlainText)
         dialog.setText('На этом компьютере нет базы данных мельницы.')
         if path:
-            dialog.setInformativeText(f'Найден проверенный дамп в папке database — {path.name}.\n'
+            source = 'внутри приложения' if is_embedded(path.parent) else 'в папке database'
+            dialog.setInformativeText(f'Найден проверенный дамп {source} — {path.name}.\n'
                                       'Восстановить из него базу данных?')
             label = 'Восстановить из дампа'
         else:

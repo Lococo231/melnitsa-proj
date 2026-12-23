@@ -7,6 +7,7 @@ param(
     [ValidateSet('OneFile', 'OneDir')]
     [string] $Mode = 'OneFile',
     [switch] $Console,
+    [string] $DatabaseDump,
     [switch] $SkipInstall
 )
 
@@ -40,6 +41,11 @@ if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     }
 }
 
+if ($DatabaseDump) {
+    if ($Mode -ne 'OneFile') { throw 'Embedding the database requires OneFile mode.' }
+    $DatabaseDump = (Resolve-Path -LiteralPath $DatabaseDump).Path
+}
+
 Push-Location -LiteralPath $Root
 try {
     if (-not $SkipInstall) {
@@ -48,6 +54,15 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "Dependency installation failed (exit code $LASTEXITCODE)."
         }
+    }
+
+    if ($DatabaseDump) {
+        & $Python -c "import sys; from pathlib import Path; sys.path.insert(0, 'project'); from database_bootstrap import verified_dump; sys.exit(verified_dump(Path(sys.argv[1]), embedded=True) is None)" $DatabaseDump
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Unexpected database dump name or SHA256.'
+        }
+        $AppName = 'CementMill-Data'
+        Write-Warning 'Private build: the unencrypted database can be extracted from this EXE.'
     }
 
     Write-Host "Building $AppName (mode: $Mode)..."
@@ -69,6 +84,9 @@ try {
     $PyInstallerArgs += @('--add-data', "$(Join-Path $Root 'compose.yaml');.")
     $PyInstallerArgs += @('--add-data', "$(Join-Path $Root 'scripts\init_postgres.sql');scripts")
     $PyInstallerArgs += @('--add-data', "$(Join-Path $Root 'database\demo-cem-i-42-5n.json');database")
+    if ($DatabaseDump) {
+        $PyInstallerArgs += @('--add-data', "$DatabaseDump;embedded_database")
+    }
     if ($Mode -eq 'OneFile') {
         $PyInstallerArgs += '--onefile'
     } else {
@@ -99,7 +117,7 @@ try {
     if ($Mode -eq 'OneDir') {
         Write-Host 'Distribute the entire dist\CementMill directory (you may ZIP it).'
     } else {
-        Write-Host 'Distribute dist\CementMill.exe. Test it on a separate Windows PC.'
+        Write-Host "Test $Executable on a separate Windows PC."
     }
 } finally {
     Pop-Location

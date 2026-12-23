@@ -43,6 +43,7 @@ from ui_data import (
 MAX_HISTORY_PREVIEW_ROWS = 2000
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
+DEMO_PRESET = ROOT / 'database' / 'demo-cem-i-42-5n.json'
 PALETTE = ['#66cbe1', '#e9ad73', '#95d6ad', '#d4a4ef', '#e5d46f',
            '#9bbbef', '#e2a2b8', '#8de0d6', '#a5cad9']
 BG = '#0e1b29'
@@ -507,7 +508,7 @@ class MillWindow(QMainWindow):
         self.setMinimumSize(QSize(790, 580))
         self.setStyleSheet(STYLE)
         try:
-            self.config_data = read_preset(ROOT / 'database' / 'demo-cem-i-42-5n.json')
+            self.config_data = read_preset(DEMO_PRESET)
             self._startup_notice = 'Демонстрационные данные ЦЕМ I 42,5Н · домол.'
         except (OSError, ValueError):
             self.config_data = default_config()
@@ -614,6 +615,7 @@ class MillWindow(QMainWindow):
         self.preset_menu = QMenu('Пресеты', self)
         self.journal_menu = QMenu('Журналы PostgreSQL', self)
         menu.addMenu(self.preset_menu)
+        self.preset_menu.addAction('Открыть демопример ЦЕМ I 42,5Н', lambda: self._load_preset_file(DEMO_PRESET))
         self.preset_menu.addAction('Загрузить параметры из JSON…', self.open_json)
         self.preset_menu.addAction('Сохранить текущие параметры в JSON…', self.save_json)
         for title, action in [
@@ -1317,10 +1319,12 @@ class MillWindow(QMainWindow):
 
     def open_json(self):
         path = self._choose_open(self, 'Загрузка пресета из JSON', 'JSON (*.json)')
-        if not path:
-            return
+        if path:
+            self._load_preset_file(Path(path))
+
+    def _load_preset_file(self, path):
         try:
-            self.apply_preset(read_preset(Path(path)), Path(path).name)
+            self.apply_preset(read_preset(path), path.name)
         except Exception as exc:
             self._error(str(exc))
 

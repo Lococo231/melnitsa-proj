@@ -2,6 +2,7 @@
 import os
 from contextlib import ExitStack
 from hashlib import sha256
+from pathlib import Path
 import secrets
 import signal
 import socket
@@ -17,6 +18,25 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 # pg_restore может выполнять SQL. Предлагаем восстановление только проверенного снимка.
 SNAPSHOT_SIZE = 626700
 DIGEST = 'dba779ff88d3c7234dac4c54c02d6cae49dea0dfcb67bd88d977b93fc96f2c64'
+EMBEDDED_DUMPS = {
+    'melnitsa-20261222.dump': (SNAPSHOT_SIZE, DIGEST),
+    'melnitsa-20261216.dump': (1313327, 'e7f3b95289b82bb79713494b8a86255dc6c19cfd47e7cd24b58c07f5d2fb8cad'),
+}
+
+
+def is_embedded(folder):
+    return getattr(sys, 'frozen', False) and folder == Path(sys._MEIPASS) / 'embedded_database'
+
+
+def verified_dump(path, *, embedded):
+    if path.is_symlink() or not path.is_file():
+        return None
+    expected = EMBEDDED_DUMPS.get(path.name) if embedded else (SNAPSHOT_SIZE, DIGEST)
+    if not expected or path.stat().st_size != expected[0]:
+        return None
+    with path.open('rb') as source:
+        data = source.read(expected[0] + 1)
+    return data if sha256(data).hexdigest() == expected[1] else None
 
 
 def _run(args, stop, *, password=None, data=None, timeout=30):
@@ -67,22 +87,20 @@ def _run(args, stop, *, password=None, data=None, timeout=30):
 
 def _choose_dump(folder, confirm, stop):
     """Проверяем именно те байты, которые попадут в pg_restore."""
+    embedded = is_embedded(folder)
     found = False
     for path in folder.glob('*.dump'):
         if stop.is_set():
             raise RuntimeError('Подготовка базы отменена.')
-        if path.is_symlink() or not path.is_file():
-            continue
         found = True
-        if path.stat().st_size != SNAPSHOT_SIZE:
-            continue
-        with path.open('rb') as source:
-            data = source.read(SNAPSHOT_SIZE + 1)
-        if sha256(data).hexdigest() == DIGEST:
+        data = verified_dump(path, embedded=embedded)
+        if data is not None:
             if confirm(path, ''):
                 return data
             break
     else:
+        if embedded:
+            raise RuntimeError('Встроенный снимок повреждён. Замените EXE проверенной копией.')
         if confirm(None, 'Контрольная сумма дампа не совпала с проверенным снимком.'
                    if found else 'В папке database нет дампа.'):
             return None
@@ -207,4 +225,6 @@ def prepare_database(storage, root, folder, data_folder, stop, confirm, *, allow
                    stop, password=password or 'unused', data=dump, timeout=90)
     if code or storage.schema_is_new():
         raise RuntimeError('Не удалось загрузить снимок PostgreSQL. Проверьте контейнер и нажмите «Повторить».')
+    if is_embedded(folder):
+        return 'База восстановлена из встроенного снимка. Можно продолжать работу.'
     return 'База восстановлена из папки database. Можно продолжать работу.'
